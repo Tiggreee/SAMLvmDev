@@ -1,25 +1,28 @@
 # SAML 2.0 Service Provider
 
-Service Provider SAML 2.0 para Single Sign-On corporativo. Implementa el flujo
-SP-initiated, validación de aserciones, gestión de certificados X.509 y registro
-de eventos de autenticación.
+Service Provider SAML 2.0 para Single Sign-On corporativo. Implementa los flujos
+iniciados por el SP y por el IdP, validación de aserciones, rotación del
+certificado de firma del IdP y registro de eventos de autenticación.
 
 ## Alcance
 
-- SAML 2.0 como Service Provider conforme a la especificación OASIS.
+- SAML 2.0 como Service Provider (Web Browser SSO).
 - Validación de firma, issuer, audience, condiciones temporales y clock skew.
 - Sesiones con cookies HTTPOnly y almacenamiento en Redis.
-- Certificados X.509 (RSA 2048) con soporte de rotación.
+- Protección contra repetición de aserciones.
+- Rotación del certificado de firma del IdP: se aceptan el vigente y el siguiente
+  mientras ambos estén configurados ([pasos](docs/ARCHITECTURE.md#certificados)).
 - Registro de eventos de autenticación.
-- Integración con Azure AD, Okta, Google Workspace, OneLogin y PingIdentity.
+- Plantillas para Azure AD, Okta, Google Workspace, OneLogin y PingIdentity, y
+  registro de cualquier IdP por variables de entorno.
 
 ## Stack
 
 | Capa | Tecnología |
 |------|------------|
-| Runtime | Node.js 18+ |
+| Runtime | Node.js 24+ |
 | Lenguaje | TypeScript 5.x |
-| HTTP | Fastify 4.x |
+| HTTP | Fastify 5.x |
 | SAML | samlify |
 | Sesiones | Redis |
 | Persistencia | PostgreSQL |
@@ -50,10 +53,9 @@ SAMLvmDev/
 ## Instalación
 
 ### Requisitos previos
-- Node.js 18.x o superior
-- npm 9.x o superior
-- Redis (para sesiones)
-- PostgreSQL 12+ (opcional; en desarrollo se usa un mock)
+- Node.js 24 o superior
+- Redis y PostgreSQL 12+ (obligatorios en producción; en desarrollo, si faltan,
+  se usa memoria)
 
 ### Pasos
 
@@ -65,7 +67,7 @@ cd SAMLvmDev
 npm install
 
 # 3. Configurar variables de entorno
-cp .env.example .env.local
+cp .env.example .env
 
 # 4. Generar certificados SP (para desarrollo)
 npm run generate:certs
@@ -87,30 +89,35 @@ npm start
 NODE_ENV=development
 PORT=3000
 HOST=localhost
-PROTOCOL=https
+PROTOCOL=http
 
 # SAML SP
-SAML_SP_ENTITY_ID=https://localhost:3000
-SAML_SP_ACS_URL=https://localhost:3000/auth/saml/acs
+SAML_SP_ENTITY_ID=http://localhost:3000
+SAML_SP_ACS_URL=http://localhost:3000/saml/acs
 SAML_SP_CERT_PATH=./certificates/sp.crt
 SAML_SP_KEY_PATH=./certificates/sp.key
 
-# Session
-SESSION_SECRET=dev-secret-change-in-production
+# Session (32 caracteres como mínimo)
+SESSION_SECRET=desarrollo-local-cambiar-en-produccion
 SESSION_TTL=86400
 
 # Redis
 REDIS_HOST=localhost
 REDIS_PORT=6379
 
-# IdP Specific (rellenar con tus datos)
+# Plantillas de IdP
 AZURE_AD_TENANT_ID=your-tenant-id
-OKTA_DOMAIN=your-domain.okta.com
+AZURE_AD_APP_ID=your-app-id
+OKTA_DOMAIN=your-domain
+OKTA_APP_ID=your-app-id
 ```
 
 ---
 
 ## Endpoints SAML
+
+### GET /saml/login?idp=<id>
+Inicia el flujo desde el SP.
 
 ### GET /saml/metadata
 Entrega el XML de configuración del SP para que el IdP pueda integrarse.
@@ -119,8 +126,8 @@ Entrega el XML de configuración del SP para que el IdP pueda integrarse.
 Assertion Consumer Service.
 Recibe el SAMLResponse, valida firma, condiciones y atributos, y establece sesión.
 
-### GET /saml/slo
-Single Logout opcional.
+### POST /saml/slo
+Cierra la sesión en el SP. El Single Logout hacia el IdP no está implementado.
 
 ### Compatibilidad de rutas
 - El contrato canónico es `/saml/*` (`/saml/metadata`, `/saml/acs`, `/saml/slo`, `/saml/login`, `/saml/login-options`, `/saml/status`).
@@ -138,22 +145,15 @@ Single Logout opcional.
 
 ## Configuración
 
-Variables de entorno requeridas:
+La lista completa con sus valores por defecto está en `.env.example`. Para un IdP
+propio:
 
 ```bash
-SP_ENTITY_ID=
-SP_ASSERTION_CONSUMER_SERVICE=
-SP_SINGLE_LOGOUT_SERVICE=
-SP_PRIVATE_KEY_PATH=
-SP_CERTIFICATE_PATH=
-
 IDP_ENTITY_ID=
 IDP_SSO_URL=
 IDP_SLO_URL=
-IDP_CERTIFICATE_PATH=
+IDP_CERT_PATH=
 ```
-
-Nota: el proyecto hoy usa nombres SAML_SP_* y por proveedor (AZURE_AD_*, OKTA_*). Se incluyen alias sugeridos en .env.example para converger.
 
 ## Integración con proveedores de identidad
 
@@ -185,7 +185,7 @@ Estas reglas definen cómo debe evolucionar el proyecto y evitan cambios no dese
 
 ### No permitido
 - Crear rutas fuera del prefijo /saml/* sin autorización explícita.
-- Modificar app.js o server.js sin instrucción directa.
+- Modificar main.ts o bootstrap.ts sin instrucción directa.
 - Alterar la estructura de carpetas definida.
 - Introducir dependencias no relacionadas con HTTP, seguridad o SAML.
 
@@ -200,41 +200,24 @@ Asegúrate de configurar las variables de entorno y certificados antes de inicia
 
 ## Ejemplo de integración: Azure AD
 
-1. Obtener el metadata del SP:
-   ```
-   GET https://yourapp.com/auth/saml/metadata
-   ```
-
-2. Registrar la aplicación en Azure AD:
-   - Azure Portal → App registrations → New registration
-   - Redirect URI: `https://yourapp.com/auth/saml/acs`
-
-3. Configurar SAML (Single sign-on → SAML):
+1. Obtener el metadata del SP: `GET https://yourapp.com/saml/metadata`
+2. En Azure Portal: Enterprise applications → New application → Create your own
+   application → Single sign-on → SAML.
+3. Basic SAML Configuration:
    - Identifier: `https://yourapp.com`
-   - Reply URL: `https://yourapp.com/auth/saml/acs`
-   - Sign-on URL: `https://yourapp.com/auth/saml/login?idp=azure-ad`
-
+   - Reply URL: `https://yourapp.com/saml/acs`
+   - Sign-on URL: `https://yourapp.com/saml/login?idp=azure-ad`
 4. Descargar el certificado de firma (Base64) y guardarlo en
    `./certificates/idp-public-certs/azure-ad.crt`.
+5. Definir `AZURE_AD_TENANT_ID` y `AZURE_AD_APP_ID`.
+6. Iniciar el flujo en `https://yourapp.com/saml/login?idp=azure-ad`.
 
-5. Definir las variables del proveedor:
-   ```env
-   AZURE_AD_TENANT_ID=xxxx-xxxx-xxxx
-   AZURE_AD_ENTITY_ID=https://sts.windows.net/{tenant-id}/
-   AZURE_AD_SSO_URL=https://login.microsoftonline.com/{tenant-id}/saml2
-   ```
-
-6. Iniciar el flujo:
-   ```
-   https://yourapp.com/auth/saml/login?idp=azure-ad
-   ```
-
-Las guías por proveedor se encuentran en `docs/idp-guides/`.
+Más detalle en la [guía de integración](docs/saml-integration-guide.md).
 
 ## Testing
 
 ```bash
-# Tests unitarios
+# Todas las pruebas
 npm test
 
 # Tests de integración
@@ -252,7 +235,8 @@ npm run test:coverage
 | Documento | Contenido |
 |-----------|-----------|
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Diseño técnico |
-| [Guías IdP](docs/idp-guides/) | Configuración por proveedor |
+| [Guía de integración](docs/saml-integration-guide.md) | Configuración en el IdP |
+| [Checklist](docs/ENTERPRISE_CHECKLIST.md) | Qué está implementado y qué falta |
 
 ## Desarrollo
 
@@ -295,11 +279,11 @@ src/shared/              ← Tipos compartidos
    samlAdapter.registerIdP(config);
    ```
 
-3. Documentar el setup en docs/idp-guides/
+3. Documentar el setup en docs/saml-integration-guide.md
 
 ## Dominios y subdominios
 
-Arquitectura de subdominios sobre `tigrelabs.xyz`. Separa la superficie de
+Plan de subdominios sobre `tigrelabs.xyz`, aún sin publicar. Separa la superficie de
 producto (el gateway SAML) de las superficies legales y operativas, de modo que
 cada documento de cumplimiento tenga una URL estable y citable.
 
@@ -337,8 +321,8 @@ Regímenes aplicables según la ubicación de los titulares de los datos:
   privacidad y notificación de brechas (72 h).
 - **California — CCPA/CPRA**. Derechos del consumidor y transparencia sobre
   compartición de datos.
-- **Enterprise readiness** — controles alineados a **SOC 2** e **ISO/IEC 27001**,
-  habitualmente requeridos por compradores corporativos.
+- **SOC 2** e **ISO/IEC 27001** — habitualmente requeridos por compradores
+  corporativos. El proyecto no tiene auditoría ni certificación.
 
 Documentos legales mínimos a publicar (en los subdominios anteriores):
 - Aviso de Privacidad / Privacy Policy (`privacy`).
@@ -442,6 +426,7 @@ docker compose up -d
 - [x] Configuración multi-tenant
 - [x] Medición de uso por tenant + facturación por consumo (Stripe)
 - [x] Enrutamiento SAML aislado por tenant
+- [x] Rotación manual del certificado de firma del IdP
 - [ ] Encriptación de aserciones
 - [ ] Single Logout (SLO) completo
 - [ ] Mapeo dinámico de atributos por usuario

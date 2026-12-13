@@ -1,364 +1,106 @@
 # Arquitectura
 
-## Diagrama de Flujo SAML
+Service Provider SAML 2.0 sobre Fastify y samlify, organizado en capas. Este
+documento describe el código existente; lo pendiente está en
+[ENTERPRISE_CHECKLIST.md](ENTERPRISE_CHECKLIST.md).
+
+## Flujo SP-initiated
+
+1. `GET /saml/login?idp=<id>` construye la AuthnRequest (binding redirect) y
+   guarda el identificador de la solicitud y el RelayState en la sesión y en la
+   cookie firmada `saml_request`.
+2. El IdP autentica y devuelve la respuesta con un POST a `/saml/acs`.
+3. El ACS resuelve el IdP (parámetro, solicitud pendiente o Issuer).
+4. `SAMLAdapter` valida:
+   - firma de la assertion con un certificado configurado para ese IdP;
+   - Issuer exacto y Audience;
+   - `NotBefore` y `NotOnOrAfter` (obligatorio), con tolerancia de reloj;
+   - una sola assertion con identificador;
+   - `InResponseTo` igual al de la solicitud pendiente; una respuesta no
+     solicitada no puede traerlo.
+5. `ProcessSAMLResponse` reserva el identificador de la assertion (protección
+   contra repetición), crea la sesión y anota el evento de auditoría.
+6. Redirección a `/dashboard` o a la ruta local del RelayState.
+
+El flujo IdP-initiated entra directo en el paso 2, sin solicitud pendiente.
+
+### Por qué hay dos cookies
+
+El POST del paso 2 llega desde otro sitio y el navegador no envía en él la cookie
+de sesión (`SameSite=Lax`). `saml_request` (`SameSite=None; Secure; HttpOnly`,
+firmada, 10 minutos) es la única que acompaña ese POST y ata la respuesta al
+navegador que inició el login.
+
+## Capas
 
 ```
-┌─────────────────┐
-│   User Browser  │
-└────────┬────────┘
-         │
-         │ 1. Click "Login with [IdP]"
-         ▼
-┌─────────────────────────────┐
-│  Your SaaS (Service Provider)│
-│  GET /auth/saml/login?idp=  │
-│  ├─ Generate SAMLRequest    │
-│  ├─ Sign & Encode           │
-│  └─ Redirect to IdP SSO URL │
-└────────┬────────────────────┘
-         │
-         │ 2. Redirect with SAMLRequest
-         ▼
-┌──────────────────────────────┐
-│  Identity Provider (IdP)      │
-│  Azure AD / Okta / Google... │
-│  ├─ Authenticate user        │
-│  ├─ Create SAMLResponse      │
-│  ├─ Sign & Encrypt           │
-│  └─ POST to ACS endpoint     │
-└────────┬─────────────────────┘
-         │
-         │ 3. POST SAMLResponse to ACS
-         ▼
-┌──────────────────────────────────────┐
-│  Your SaaS (ACS - /auth/saml/acs)    │
-│  ├─ Receive SAMLResponse             │
-│  ├─ Verify Signature (IdP cert)      │
-│  ├─ Validate Issuer                  │
-│  ├─ Validate Audience                │
-│  ├─ Check timestamps (+ clock skew)  │
-│  ├─ Extract Attributes               │
-│  ├─ Map to User Profile              │
-│  ├─ Create/Update User               │
-│  ├─ Create Session                   │
-│  ├─ Log Audit Event                  │
-│  └─ Set Secure Session Cookie        │
-└────────┬─────────────────────────────┘
-         │
-         │ 4. Redirect to Dashboard
-         ▼
-┌──────────────────────────┐
-│  User Authenticated      │
-│  Access to Application   │
-└──────────────────────────┘
-```
-
-## Capas de Arquitectura
-
-### 1. Domain Layer (src/domain/)
-**Independiente de frameworks - Pura lógica de negocio**
-
-```
-domain/
-├── saml/
-│   ├── entities/           # Objetos de dominio
-│   │   ├── SAMLResponseEntity
-│   │   ├── SAMLAssertionEntity
-│   │   └── UserProfile
-│   │
-│   ├── repositories/       # Interfaces (contratos)
-│   │   ├── ISAMLConfigRepository
-│   │   ├── ISessionRepository
-│   │   └── IAuditLogRepository
-│   │
-│   ├── usecases/           # Casos de uso
-│   │   ├── InitiateSSOLogin
-│   │   ├── ProcessSAMLResponse
-│   │   ├── GenerateMetadata
-│   │   ├── ValidateSAMLAssertion
-│   │   └── LogoutUser
-│   │
-│   └── exceptions/         # Excepciones de dominio
-│       ├── InvalidSAMLResponseException
-│       ├── InvalidSignatureException
-│       └── ClockSkewException
-```
-
-**Características:**
-- Sin dependencias externas
-- Validaciones de negocio
-- Reglas SAML puras
-
-### 2. Application Layer (src/application/)
-**Orquestación de casos de uso**
-
-```
-application/
-├── services/               # Orquestadores
-│   ├── SSOAuthenticationService
-│   ├── SAMLValidationService
-│   ├── SAMLMetadataService
-│   └── AuditService
-│
-├── dtos/                   # Data Transfer Objects
-│   ├── LoginRequestDTO
-│   ├── SAMLResponseDTO
-│   └── UserProfileDTO
-│
-└── mappers/                # Transformaciones
-    └── SAMLAttributeMapper
-```
-
-**Características:**
-- Conecta dominio con infraestructura
-- Transacciones
-- Validaciones de aplicación
-
-### 3. Infrastructure Layer (src/infrastructure/)
-**Implementaciones técnicas específicas**
-
-```
-infrastructure/
-├── saml/
-│   ├── SAMLAdapter.ts      # Wrapper de passport-saml + samlify
-│   ├── MetadataGenerator.ts
-│   ├── SignatureValidator.ts
-│   └── AssertionProcessor.ts
-│
-├── certificate/
-│   ├── CertificateManager.ts
-│   ├── CertificateRotationService.ts
-│   └── KeyRotationService.ts
-│
-├── persistence/
-│   ├── repositories/       # Implementaciones reales
-│   │   ├── SAMLConfigRepository (SQL)
-│   │   ├── SessionRepository (Redis)
-│   │   └── AuditLogRepository (TimescaleDB)
-│   │
-│   └── database/
-│       └── models/         # Schemas
-│
-├── config/
-│   ├── idp-configs/        # Templates de IdP
-│   │   ├── azure-ad.config.ts
-│   │   ├── okta.config.ts
-│   │   └── ...
-│   │
-│   └── saml-settings.ts
-│
-└── logger/
-    └── AuditLogger.ts
-```
-
-**Características:**
-- Implementaciones específicas
-- Integración con BD
-- Herramientas externas
-
-### 4. Interfaces Layer (src/interfaces/)
-**HTTP Controllers & Middleware**
-
-```
-interfaces/
-├── http/
-│   ├── controllers/
-│   │   └── AuthController.ts
-│   │
+src/
+├── domain/saml/
+│   ├── usecases/        InitiateSSOLogin, ProcessSAMLResponse, LogoutUser
+│   ├── ports/           ISAMLValidator
+│   ├── repositories/    contratos de configuración, sesión, auditoría y tenants
+│   └── exceptions/
+├── application/services/
+│                        SSOAuthentication, SAMLMetadata, Tenant, Billing, Audit
+├── infrastructure/
+│   ├── saml/            SAMLAdapter (samlify)
+│   ├── config/          validación de entorno y plantillas de IdP
+│   ├── persistence/     PostgreSQL, Redis y almacenes en memoria
+│   └── observability/   métricas Prometheus
+├── interfaces/http/
+│   ├── controllers/     Auth, TenantAuth, Admin, PendingSAMLRequest, RelayState
 │   └── routes/
-│       └── authRoutes.ts
-│
-└── middleware/
-    ├── SAMLValidationMiddleware.ts
-    ├── SessionMiddleware.ts
-    ├── ErrorHandlingMiddleware.ts
-    └── AuditMiddleware.ts
+├── bootstrap.ts         servidor, cabeceras, CORS, límites y sesiones
+└── main.ts              composición
 ```
 
-**Características:**
-- Endpoints REST
-- Validación de entrada
-- Manejo de errores HTTP
+## Persistencia
 
-## Flujo de Validación SAML Rigurosa
+| Dato | Almacén |
+|------|---------|
+| Sesiones HTTP, sesiones SAML y assertions usadas | Redis |
+| Auditoría, configuración de IdP y tenants | PostgreSQL |
 
-```typescript
-// En ProcessSAMLResponse Use Case
+En desarrollo, sin Redis o PostgreSQL se usa memoria. En producción el arranque
+falla.
 
-async execute(samlResponse, idpName, ipAddress, userAgent) {
-  
-  // 1. Obtener config IdP
-  const idpConfig = await this.configRepository.getByIdP(idpName);
-  
-  // 2. Decodificar SAML Response
-  const samlResponse = decode(encodedSAMLResponse);
-  
-  // 3. Validar firma con certificado del IdP
-  if (!validateSignature(samlResponse, idpConfig.certificate)) {
-    throw InvalidSignatureException();
-  }
-  
-  // 4. Validar Issuer
-  if (samlResponse.issuer !== idpConfig.entityID) {
-    throw InvalidIssuerException();
-  }
-  
-  // 5. Validar Audience
-  if (samlResponse.audience !== process.env.SAML_SP_ENTITY_ID) {
-    throw InvalidAudienceException();
-  }
-  
-  // 6. Validar Timestamps con Clock Skew
-  const clockSkew = 60; // segundos (configurable)
-  const now = Date.now();
-  
-  if (now < assertion.notBefore - clockSkew) {
-    throw AssertionNotYetValidException();
-  }
-  
-  if (now > assertion.notOnOrAfter + clockSkew) {
-    throw AssertionExpiredException();
-  }
-  
-  // 7. Extraer atributos
-  const attributes = mapAttributes(samlResponse);
-  
-  // 8. Validar atributos esenciales
-  if (!attributes.email) {
-    throw InvalidAssertionException("Email attribute required");
-  }
-  
-  // 9. Crear/actualizar usuario
-  const user = await createOrUpdateUser(attributes);
-  
-  // 10. Crear sesión segura
-  const session = await createSession(user, idpName);
-  
-  // 11. Log de auditoría
-  await logLoginSuccess(user.email, idpName, ipAddress);
-  
-  return { sessionId: session.id, userId: user.id, attributes };
-}
-```
+## Multi-tenant
 
-## Mecanismos de Seguridad
+Cada organización tiene `GET /saml/t/:slug/login` y `POST /saml/t/:slug/acs`, que
+solo aceptan sus propios IdP. La administración vive en `/admin/*`, protegida por
+`ADMIN_API_KEY`.
 
-### 1. Firma de SAML Requests
-```
-POST /auth/saml/login?idp=azure-ad
-→ Genera SAMLRequest
-→ Firma con clave privada SP
-→ Codifica en Base64
-→ Redirige a IdP con SAMLRequest firmado
-```
+## Controles HTTP
 
-### 2. Validación de SAML Response
-```
-IdP POST SAMLResponse
-→ Validar firma con cert público del IdP
-→ Validar no-malleability (no puede ser modificado)
-→ Validar timestamps contra reloj del servidor
-→ Validar issuer vs IdP conocido
-→ Validar audience vs SP Entity ID
-→ Validar subject confirmation recipient
-```
+- Cookie de sesión `HttpOnly`, `Secure` en producción, `SameSite=Lax`.
+- Cabeceras con Helmet (CSP y HSTS), CORS limitado a `CORS_ORIGIN`.
+- Límite de 60 peticiones por minuto; `/metrics` queda excluido.
+- El RelayState solo redirige a rutas locales.
 
-### 3. Clock Skew Handling
-```
-Server Time: 10:00:00
-Assertion NotBefore: 10:00:30 (30 segundos en el futuro)
-Clock Skew Tolerance: 60 segundos
+## Certificados
 
-VÁLIDO (dentro de tolerancia)
+**SP.** Se leen al arrancar desde `SAML_SP_CERT_PATH` y `SAML_SP_KEY_PATH`.
+Sustituirlos requiere reiniciar y volver a entregar el metadata a cada IdP. No
+hay renovación automática.
 
-Si skew > 60 segundos → RECHAZO
-```
+**IdP.** El archivo de certificado admite uno o dos bloques PEM. Para rotar:
 
-### 4. Cookies Seguras
-```
-Set-Cookie: sessionId=abc123; 
-  HttpOnly;                    // No accesible desde JavaScript
-  Secure;                      // Solo HTTPS
-  SameSite=Strict;            // No enviar en cross-site requests
-  Max-Age=86400;              // 24 horas
-  Path=/;
-  Domain=yourdomain.com;
-```
+1. Descargar el certificado siguiente del IdP.
+2. Añadirlo al mismo archivo, debajo del vigente, y reiniciar el servicio.
+3. Activar el certificado nuevo en el IdP.
+4. Retirar el anterior del archivo y reiniciar.
 
-### 5. Session Management
-```
-Session almacenada en Redis
-├─ Clave: session:{sessionId}
-├─ TTL: 24 horas (renovable)
-└─ Contenido encriptado
+Con dos certificados configurados, la respuesta debe incluir en `KeyInfo` el
+certificado con el que se firmó.
 
-Validaciones por request:
-├─ Session existe
-├─ No expirada
-├─ IP del cliente sin cambios (opcional)
-├─ User-Agent sin cambios (opcional)
-└─ Renovar TTL (sliding window)
-```
+## Atributos
 
-## Mapeo de Atributos por IdP
+`attributeMapping` define por IdP los nombres de correo, nombre, apellido, grupos
+y roles. Las plantillas usan los claims
+`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/*`. Si no llega el correo,
+se toma el NameID.
 
-### Azure AD
-```
-Attribute SAML              → App Attribute
-emailaddress               → email
-givenname                  → givenName
-surname                    → surname
-http://schemas.xmlsoap.org/claims/Group → groups
-```
+## Observabilidad
 
-### Okta
-```
-Attribute SAML              → App Attribute
-email                      → email
-firstName                  → givenName
-lastName                   → surname
-groups                     → groups
-```
-
-### Google Workspace
-```
-Attribute SAML              → App Attribute
-email                      → email
-firstName                  → givenName
-lastName                   → surname
-title                      → jobTitle
-```
-
-## Rotación de Certificados
-
-### Flujo Automático
-```
-Cron job cada 24 horas:
-  1. Verificar expiración de SP cert
-  2. Si faltan <90 días:
-     ├─ Generar nuevo par RSA 2048-bit
-     ├─ Hacer backup del viejo
-     ├─ Guardar nuevo en almacenamiento seguro
-     └─ Log de auditoría
-  3. Notificar a clientes si cambio importante
-  4. Actualizar metadata si sea necesario
-```
-
-## Checklist de Deployment Seguro
-
-- [ ] HTTPS habilitado en todos endpoints
-- [ ] Certificados X.509 válidos (no autofirmados en prod)
-- [ ] Variables de entorno configuradas
-- [ ] BD configurada y accesible
-- [ ] Redis configurado para sesiones
-- [ ] Audit logs configurado
-- [ ] CORS correctamente restringido
-- [ ] Rate limiting activado
-- [ ] Logs monitoreados
-- [ ] Certificados de IdP verificados
-- [ ] Metadata descargada de cada IdP
-- [ ] Clock sincronizado con NTP
-- [ ] Backup de certificados privados
-- [ ] Rotación de certificados programada
-- [ ] Alertas de login fallidos
-- [ ] Alertas de certificados próximos a expirar
+`GET /health` y `GET /metrics` (latencia HTTP, validaciones por IdP, sesiones
+activas y autenticaciones por tenant).
