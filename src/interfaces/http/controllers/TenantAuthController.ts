@@ -6,16 +6,15 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { TenantService } from '@application/services/TenantService';
 import { SSOAuthenticationService } from '@application/services/SSOAuthenticationService';
-import { AuditService } from '@application/services/AuditService';
 import { BillingService } from '@application/services/BillingService';
 import { tenantAuthentications } from '@infrastructure/observability/Metrics';
 import { getRelayStateRedirect } from './RelayStateRedirect';
+import { forgetRequest, pendingRequest, rememberRequest } from './PendingSAMLRequest';
 
 export class TenantAuthController {
   constructor(
     private tenantService: TenantService,
     private ssoAuthService: SSOAuthenticationService,
-    private auditService: AuditService,
     private billingService?: BillingService
   ) {}
 
@@ -43,6 +42,7 @@ export class TenantAuthController {
       request.session.samlRequestId = result.requestId;
       request.session.idp = idp;
       request.session.tenantId = tenant.id;
+      rememberRequest(reply, { idp, requestId: result.requestId, relayState: result.relayState });
       return reply.status(302).redirect(result.redirectUrl);
     } catch (error) {
       return reply.status(400).send({
@@ -67,10 +67,10 @@ export class TenantAuthController {
     // Resolución aislada: solo entre los IdP del tenant.
     const tenantIdps = await this.tenantService.listIdPs(tenant.id);
     const allowedIds = tenantIdps.map((c) => c.id);
+    const pending = pendingRequest(request, SAMLResponse);
     const idp =
-      (request.session?.idp && allowedIds.includes(request.session.idp)
-        ? request.session.idp
-        : null) || this.ssoAuthService.resolveIdPByIssuerScoped(SAMLResponse, allowedIds);
+      (pending.idp && allowedIds.includes(pending.idp) ? pending.idp : null) ||
+      this.ssoAuthService.resolveIdPByIssuerScoped(SAMLResponse, allowedIds);
 
     if (!idp) {
       return reply.status(400).send({
@@ -79,7 +79,7 @@ export class TenantAuthController {
       });
     }
 
-    const redirectUrl = getRelayStateRedirect(RelayState, request.session?.relayState);
+    const redirectUrl = getRelayStateRedirect(RelayState, pending.relayState);
     if (redirectUrl === null) {
       return reply.status(400).send({ error: 'Invalid RelayState' });
     }
@@ -93,7 +93,7 @@ export class TenantAuthController {
         idp,
         ipAddress,
         userAgent,
-        request.session?.samlRequestId
+        pending.requestId
       );
       request.session.userId = result.userId;
       request.session.email = result.email;
@@ -103,8 +103,8 @@ export class TenantAuthController {
       request.session.authenticated = true;
       request.session.relayState = undefined;
       request.session.samlRequestId = undefined;
+      forgetRequest(reply);
 
-      await this.auditService.logLoginAttempt(result.email, idp, ipAddress, true);
       tenantAuthentications.labels(tenant.slug, 'success').inc();
 
       // Reporte de consumo a Stripe (fire-and-forget): no interrumpe el login.
@@ -116,13 +116,6 @@ export class TenantAuthController {
 
       return reply.status(302).redirect(redirectUrl);
     } catch (error) {
-      await this.auditService.logLoginAttempt(
-        'unknown',
-        idp,
-        ipAddress,
-        false,
-        error instanceof Error ? error.message : 'Unknown error'
-      );
       tenantAuthentications.labels(tenant.slug, 'failure').inc();
       return reply.status(400).send({
         error: 'SAML validation failed',

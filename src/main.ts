@@ -14,7 +14,6 @@ import { AuthController } from '@interfaces/http/controllers/AuthController';
 import { SAMLAdapter } from '@infrastructure/saml/SAMLAdapter';
 import { SSOAuthenticationService } from '@application/services/SSOAuthenticationService';
 import { SAMLMetadataService } from '@application/services/SAMLMetadataService';
-import { AuditService } from '@application/services/AuditService';
 import { TenantService } from '@application/services/TenantService';
 import { BillingService } from '@application/services/BillingService';
 import { createPostgresPool } from '@infrastructure/persistence/database/PostgresPool';
@@ -249,13 +248,10 @@ export async function buildApp(
 
     const metadataService = new SAMLMetadataService(samlAdapter);
 
-    const auditService = new AuditService(auditLogRepo);
-
     // Crear controlador
     const authController = new AuthController(
       ssoAuthService,
-      metadataService,
-      auditService
+      metadataService
     );
 
     // Servicio y controlador de administración (multi-tenant)
@@ -277,7 +273,6 @@ export async function buildApp(
     const tenantAuthController = new TenantAuthController(
       tenantService,
       ssoAuthService,
-      auditService,
       billingService
     );
 

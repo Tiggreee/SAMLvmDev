@@ -78,13 +78,24 @@ export async function createFastifyServer(): Promise<FastifyInstance> {
     }),
   });
 
-  // Cookies
-  await fastify.register(fastifyCookie);
+  // Cookies. El mismo secreto firma la sesión y la cookie de solicitud pendiente.
+  // El secreto de sesión debe tener al menos 32 caracteres (requisito de
+  // @fastify/session). En producción es obligatorio definirlo; en desarrollo
+  // se usa un placeholder con la longitud mínima.
+  const isProduction = process.env.NODE_ENV === 'production';
+  const sessionSecret = process.env.SESSION_SECRET;
+  if (isProduction && (!sessionSecret || sessionSecret.length < 32)) {
+    throw new Error(
+      'SESSION_SECRET es obligatorio en producción y debe tener al menos 32 caracteres'
+    );
+  }
+
+  const cookieSecret = sessionSecret || 'dev-session-secret-change-me-please-32';
+  await fastify.register(fastifyCookie, { secret: cookieSecret });
 
   // Session Management
   const redisUrl = buildRedisUrl();
 
-  const isProduction = process.env.NODE_ENV === 'production';
   let sessionStore: InstanceType<typeof RedisStore> | undefined;
 
   try {
@@ -104,19 +115,9 @@ export async function createFastifyServer(): Promise<FastifyInstance> {
     sessionStore = undefined;
   }
 
-  // El secreto de sesión debe tener al menos 32 caracteres (requisito de
-  // @fastify/session). En producción es obligatorio definirlo; en desarrollo
-  // se usa un placeholder con la longitud mínima.
-  const sessionSecret = process.env.SESSION_SECRET;
-  if (isProduction && (!sessionSecret || sessionSecret.length < 32)) {
-    throw new Error(
-      'SESSION_SECRET es obligatorio en producción y debe tener al menos 32 caracteres'
-    );
-  }
-
   await fastify.register(fastifySession, {
     ...(sessionStore ? { store: sessionStore } : {}),
-    secret: sessionSecret || 'dev-session-secret-change-me-please-32',
+    secret: cookieSecret,
     cookie: {
       maxAge: parseInt(process.env.SESSION_TTL || '86400') * 1000,
       secure: isProduction || process.env.HTTPS_ONLY === 'true',

@@ -292,9 +292,13 @@ export class SAMLAdapter implements ISAMLValidator {
         ]
       : undefined;
 
+    // Durante una rotación del IdP el archivo trae dos certificados PEM, el
+    // vigente y el siguiente, y se acepta la firma de cualquiera de los dos.
+    const certificates = material.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+
     return IdentityProvider({
       entityID: idpConfig.entityID,
-      signingCert: material,
+      signingCert: certificates && certificates.length > 1 ? certificates : material,
       singleSignOnService: ssoServices,
       ...(sloServices ? { singleLogoutService: sloServices } : {}),
       nameIDFormat: [

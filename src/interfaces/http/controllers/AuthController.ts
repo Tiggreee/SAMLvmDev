@@ -3,15 +3,14 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { SSOAuthenticationService } from '@application/services/SSOAuthenticationService';
 import { SAMLMetadataService } from '@application/services/SAMLMetadataService';
-import { AuditService } from '@application/services/AuditService';
 import { samlValidationTotal, activeSessions } from '@infrastructure/observability/Metrics';
 import { getRelayStateRedirect } from './RelayStateRedirect';
+import { forgetRequest, pendingRequest, rememberRequest } from './PendingSAMLRequest';
 
 export class AuthController {
   constructor(
     private ssoAuthService: SSOAuthenticationService,
-    private metadataService: SAMLMetadataService,
-    private auditService: AuditService
+    private metadataService: SAMLMetadataService
   ) {}
 
   /**
@@ -35,6 +34,7 @@ export class AuthController {
       request.session.relayState = result.relayState;
       request.session.samlRequestId = result.requestId;
       request.session.idp = idp;
+      rememberRequest(reply, { idp, requestId: result.requestId, relayState: result.relayState });
 
       return reply.status(302).redirect(result.redirectUrl);
     } catch (error) {
@@ -67,9 +67,10 @@ export class AuthController {
       // como respaldo, descubrirlo por el Issuer de la propia respuesta (flujo
       // IdP-initiated / ACS multi-tenant: el IdP da clic en su panel y postea
       // aquí sin `idp` ni sesión previa).
+      const pending = pendingRequest(request, SAMLResponse);
       const idp =
         (request.query as { idp?: string })?.idp ||
-        request.session?.idp ||
+        pending.idp ||
         this.ssoAuthService.resolveIdPByIssuer(SAMLResponse);
       if (!idp) {
         return reply.status(400).send({
@@ -78,7 +79,7 @@ export class AuthController {
         });
       }
 
-      const redirectUrl = getRelayStateRedirect(RelayState, request.session?.relayState);
+      const redirectUrl = getRelayStateRedirect(RelayState, pending.relayState);
       if (redirectUrl === null) {
         return reply.status(400).send({ error: 'Invalid RelayState' });
       }
@@ -92,7 +93,7 @@ export class AuthController {
         idp,
         ipAddress,
         userAgent,
-        request.session?.samlRequestId
+        pending.requestId
       );
 
       // Crear sesión segura
@@ -103,31 +104,14 @@ export class AuthController {
       request.session.authenticated = true;
       request.session.relayState = undefined;
       request.session.samlRequestId = undefined;
-
-      // Log de auditoría
-      await this.auditService.logLoginAttempt(
-        result.email,
-        idp,
-        ipAddress,
-        true
-      );
+      forgetRequest(reply);
 
       samlValidationTotal.labels(idp, 'success').inc();
       activeSessions.inc();
 
       return reply.status(302).redirect(redirectUrl);
     } catch (error) {
-      const ipAddress = request.ip;
       const idp = request.session?.idp || 'unknown';
-
-      // Log de error
-      await this.auditService.logLoginAttempt(
-        'unknown',
-        idp,
-        ipAddress,
-        false,
-        error instanceof Error ? error.message : 'Unknown error'
-      );
 
       samlValidationTotal.labels(idp, 'failure').inc();
 
@@ -167,7 +151,6 @@ export class AuthController {
     try {
       const sessionId = request.session?.samlSessionId;
       const userId = request.session?.userId;
-      const idp = request.session?.idp || 'unknown';
 
       if (!sessionId || !userId) {
         return reply.status(401).send({
@@ -178,11 +161,8 @@ export class AuthController {
 
       const ipAddress = request.ip;
 
-      // Cerrar sesión
+      // Cerrar sesión (el caso de uso registra el evento de auditoría)
       await this.ssoAuthService.logout(sessionId, userId, ipAddress);
-
-      // Log de auditoría
-      await this.auditService.logLogout(userId, idp, ipAddress);
 
       // Destruir sesión
       await request.session.destroy();

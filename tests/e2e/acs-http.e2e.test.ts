@@ -126,7 +126,7 @@ describe('SAML ACS HTTP flow (signed, form-urlencoded)', () => {
   it('rechaza un RelayState que no corresponde a la sesión iniciada', async () => {
     const login = await app.inject({ method: 'GET', url: `/saml/login?idp=${IDP_NAME}` });
     const setCookie = login.headers['set-cookie'];
-    const cookie = (Array.isArray(setCookie) ? setCookie[0] : String(setCookie)).split(';')[0];
+    const cookie = [setCookie].flat().map((c) => String(c).split(';')[0]).join('; ');
     const res = await app.inject({
       method: 'POST',
       url: `/saml/acs?idp=${IDP_NAME}`,
@@ -144,7 +144,7 @@ describe('SAML ACS HTTP flow (signed, form-urlencoded)', () => {
     const login = await app.inject({ method: 'GET', url: `/saml/login?idp=${IDP_NAME}` });
     const relayState = new URL(String(login.headers.location)).searchParams.get('RelayState')!;
     const setCookie = login.headers['set-cookie'];
-    const cookie = (Array.isArray(setCookie) ? setCookie[0] : String(setCookie)).split(';')[0];
+    const cookie = [setCookie].flat().map((c) => String(c).split(';')[0]).join('; ');
     const { context } = await buildMockIdP().createLoginResponse(
       buildReferenceSP(),
       { extract: { request: { id: '_other-request' } } },
@@ -172,7 +172,7 @@ describe('SAML ACS HTTP flow (signed, form-urlencoded)', () => {
     });
     const { context } = await idp.createLoginResponse(sp, requestInfo, 'post', { email: USER_EMAIL });
     const setCookie = login.headers['set-cookie'];
-    const cookie = (Array.isArray(setCookie) ? setCookie[0] : String(setCookie)).split(';')[0];
+    const cookie = [setCookie].flat().map((c) => String(c).split(';')[0]).join('; ');
     const res = await app.inject({
       method: 'POST',
       url: `/saml/acs?idp=${IDP_NAME}`,
