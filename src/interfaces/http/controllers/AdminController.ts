@@ -4,8 +4,8 @@
 // maestra de administración (ADMIN_API_KEY) mediante el hook en adminRoutes.
 
 import { FastifyRequest, FastifyReply } from 'fastify';
-import { TenantService } from '@application/services/TenantService';
-import { IdPConfig } from '@shared/types/saml.types';
+import { ConflictError, RegisterIdPInput, TenantService } from '@application/services/TenantService';
+import { safeEqual } from '../safeEqual';
 
 interface CreateTenantBody {
   name: string;
@@ -14,8 +14,6 @@ interface CreateTenantBody {
 interface SetEnabledBody {
   enabled: boolean;
 }
-
-type RegisterIdPBody = Omit<IdPConfig, 'tenantId'>;
 
 export class AdminController {
   constructor(private tenantService: TenantService) {}
@@ -28,9 +26,10 @@ export class AdminController {
     if (!configured) {
       return reply.status(503).send({ error: 'Admin disabled', message: 'ADMIN_API_KEY is not configured' });
     }
-    if (!key || key !== configured) {
+    if (typeof key !== 'string' || !safeEqual(key, configured)) {
       return reply.status(401).send({ error: 'Unauthorized', message: 'Invalid admin key' });
     }
+    await request.session.regenerate();
     request.session.isAdmin = true;
     return reply.status(200).send({ ok: true });
   }
@@ -92,28 +91,64 @@ export class AdminController {
 
   async registerIdP(request: FastifyRequest, reply: FastifyReply) {
     const { id } = request.params as { id: string };
-    const body = request.body as RegisterIdPBody;
-    if (!body?.id || !body?.entityID || !body?.singleSignOnServiceUrl) {
-      return reply.status(400).send({
-        error: 'Bad request',
-        message: 'IdP requires id, entityID and singleSignOnServiceUrl',
-      });
+    try {
+      const idp = await this.tenantService.registerIdP(id, (request.body ?? {}) as RegisterIdPInput);
+      return idp ? reply.status(201).send(idp) : this.tenantNotFound(reply, id);
+    } catch (error) {
+      return this.rejected(reply, 'IdP registration failed', error);
     }
-    const registered = await this.tenantService.registerIdP(id, body);
-    if (!registered) {
-      return reply.status(404).send({ error: 'Not found', message: `Tenant ${id} not found` });
-    }
-    return reply.status(201).send(registered);
   }
 
   async listIdPs(request: FastifyRequest, reply: FastifyReply) {
     const { id } = request.params as { id: string };
-    const tenant = await this.tenantService.getTenant(id);
-    if (!tenant) {
-      return reply.status(404).send({ error: 'Not found', message: `Tenant ${id} not found` });
+    if (!(await this.tenantService.getTenant(id))) {
+      return this.tenantNotFound(reply, id);
     }
-    const idps = await this.tenantService.listIdPs(id);
-    return reply.status(200).send({ idps });
+    return reply.send({ idps: await this.tenantService.listIdPs(id) });
+  }
+
+  async deleteIdP(request: FastifyRequest, reply: FastifyReply) {
+    const { id, idpId } = request.params as { id: string; idpId: string };
+    return (await this.tenantService.deleteIdP(id, idpId))
+      ? reply.status(204).send()
+      : reply.status(404).send({ error: 'Not found', message: `IdP ${idpId} not found` });
+  }
+
+  async createClient(request: FastifyRequest, reply: FastifyReply) {
+    const { id } = request.params as { id: string };
+    try {
+      // clientSecret se devuelve una sola vez.
+      const client = await this.tenantService.createOidcClient(id, (request.body ?? {}) as object);
+      return client ? reply.status(201).send(client) : this.tenantNotFound(reply, id);
+    } catch (error) {
+      return this.rejected(reply, 'Client creation failed', error);
+    }
+  }
+
+  async listClients(request: FastifyRequest, reply: FastifyReply) {
+    const { id } = request.params as { id: string };
+    if (!(await this.tenantService.getTenant(id))) {
+      return this.tenantNotFound(reply, id);
+    }
+    return reply.send({ clients: await this.tenantService.listOidcClients(id) });
+  }
+
+  async deleteClient(request: FastifyRequest, reply: FastifyReply) {
+    const { id, clientId } = request.params as { id: string; clientId: string };
+    return (await this.tenantService.deleteOidcClient(id, clientId))
+      ? reply.status(204).send()
+      : reply.status(404).send({ error: 'Not found', message: `Client ${clientId} not found` });
+  }
+
+  private tenantNotFound(reply: FastifyReply, id: string) {
+    return reply.status(404).send({ error: 'Not found', message: `Tenant ${id} not found` });
+  }
+
+  private rejected(reply: FastifyReply, title: string, error: unknown) {
+    return reply.status(error instanceof ConflictError ? 409 : 400).send({
+      error: title,
+      message: error instanceof Error ? error.message : 'Unknown error',
+    });
   }
 
   async getUsage(request: FastifyRequest, reply: FastifyReply) {

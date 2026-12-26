@@ -1,4 +1,4 @@
-// Configuración Fastify
+// Configuración Fastify: seguridad, sesión, errores y sondas.
 
 import Fastify, { FastifyInstance, FastifyError } from 'fastify';
 import fastifyHelmet from '@fastify/helmet';
@@ -8,68 +8,84 @@ import fastifySession from '@fastify/session';
 import fastifyCookie from '@fastify/cookie';
 import fastifyRateLimit from '@fastify/rate-limit';
 import RedisStore from 'connect-redis';
-import redis from 'redis';
 import { registry, httpRequestDuration } from '@infrastructure/observability/Metrics';
-import { buildRedisUrl } from '@infrastructure/persistence/redis/RedisClient';
+import type { EnvConfig } from '@infrastructure/config/EnvConfig';
+import type { Persistence } from '@infrastructure/persistence/createPersistence';
+import { safeEqual } from '@interfaces/http/safeEqual';
 
-export async function createFastifyServer(): Promise<FastifyInstance> {
+type TrustProxy = false | string | ((address: string, hop: number) => boolean);
+
+export function parseTrustProxy(value?: string): TrustProxy {
+  if (!value || value === 'false') {
+    return false;
+  }
+  // Un número indica cuántos saltos, contando desde aquí, son proxies propios.
+  return /^\d+$/.test(value) ? (_address, hop) => hop < Number(value) : value;
+}
+
+export async function createFastifyServer(
+  env: EnvConfig,
+  persistence: Pick<Persistence, 'redisClient' | 'checks'>
+): Promise<FastifyInstance> {
+  const isProduction = env.NODE_ENV === 'production';
+
   const fastify = Fastify({
-    // Behind the Caddy reverse proxy: trust X-Forwarded-* so req.ip and
-    // req.protocol reflect the real client (correct rate-limit keying and
-    // audit logging) instead of the proxy's address.
-    trustProxy: true,
+    // La IP del cliente decide el límite de peticiones y queda en auditoría.
+    // Confiar en X-Forwarded-For sin un proxy delante permitiría inventarla.
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
     logger: {
-      level: process.env.LOG_LEVEL || 'info',
-      transport: {
-        target: 'pino-pretty',
-        options: {
-          colorize: true,
-          translateTime: 'SYS:standard',
-          ignore: 'pid,hostname',
-        },
+      level: env.LOG_LEVEL,
+      // Sin query string: lleva códigos, tokens y mensajes SAML.
+      serializers: {
+        req: (request) => ({
+          method: request.method,
+          url: request.url.split('?')[0],
+          ip: request.ip,
+        }),
       },
+      // JSON en producción (lo leen los agregadores); legible en desarrollo.
+      ...(isProduction
+        ? {}
+        : {
+            transport: {
+              target: 'pino-pretty',
+              options: { colorize: true, translateTime: 'SYS:standard', ignore: 'pid,hostname' },
+            },
+          }),
     },
   });
 
-  // Security Headers
   await fastify.register(fastifyHelmet, {
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'"],
-        styleSrc: ["'self'", "'unsafe-inline'"],
-        imgSrc: ["'self'", 'data:', 'https:'],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'"],
+        imgSrc: ["'self'", 'data:'],
         connectSrc: ["'self'"],
         fontSrc: ["'self'"],
         objectSrc: ["'none'"],
-        mediaSrc: ["'self'"],
-        frameSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+        // Sin TLS local, esta directiva rompería la consola en desarrollo.
+        upgradeInsecureRequests: isProduction ? [] : null,
       },
     },
-    hsts: {
-      maxAge: 31536000, // 1 año
-      includeSubDomains: true,
-      preload: true,
-    },
+    hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
   });
 
-  // CORS
   await fastify.register(fastifyCors, {
-    origin: process.env.CORS_ORIGIN?.split(',') || 'http://localhost:3000',
+    origin: env.CORS_ORIGIN.split(','),
     credentials: true,
   });
 
-  // Cuerpo application/x-www-form-urlencoded: los IdP entregan la respuesta
-  // SAML al ACS mediante un POST form-urlencoded (SAMLResponse, RelayState).
-  // Sin este parser, el ACS rechazaría el POST real del IdP con 415.
+  // El IdP entrega la respuesta SAML con un POST form-urlencoded.
   await fastify.register(fastifyFormbody);
 
-  // Rate-limiting global — protects all endpoints including the public ACS.
-  // ACS is the highest-risk surface (unauthenticated POST, SAML XML parsing).
-  // Limit: 60 req/min globally; individual routes can override downward.
+  // Límite por IP. Es holgado porque una oficina entera suele compartir una; las
+  // rutas sensibles (login de administración) definen uno más estricto.
   await fastify.register(fastifyRateLimit, {
     global: true,
-    max: 60,
+    max: 300,
     timeWindow: '1 minute',
     errorResponseBuilder: (_request, context) => ({
       error: 'TooManyRequests',
@@ -78,119 +94,88 @@ export async function createFastifyServer(): Promise<FastifyInstance> {
     }),
   });
 
-  // Cookies
   await fastify.register(fastifyCookie);
-
-  // Session Management
-  const redisUrl = buildRedisUrl();
-
-  const isProduction = process.env.NODE_ENV === 'production';
-  let sessionStore: InstanceType<typeof RedisStore> | undefined;
-
-  try {
-    const redisClient = redis.createClient({ url: redisUrl });
-    await redisClient.connect();
-    sessionStore = new RedisStore({
-      client: redisClient,
-      prefix: 'session:',
-    });
-  } catch (error) {
-    if (isProduction) {
-      throw error;
-    }
-    fastify.log.warn(
-      'Redis no disponible: usando almacén de sesión en memoria (solo desarrollo)'
-    );
-    sessionStore = undefined;
-  }
-
-  // El secreto de sesión debe tener al menos 32 caracteres (requisito de
-  // @fastify/session). En producción es obligatorio definirlo; en desarrollo
-  // se usa un placeholder con la longitud mínima.
-  const sessionSecret = process.env.SESSION_SECRET;
-  if (isProduction && (!sessionSecret || sessionSecret.length < 32)) {
-    throw new Error(
-      'SESSION_SECRET es obligatorio en producción y debe tener al menos 32 caracteres'
-    );
-  }
-
   await fastify.register(fastifySession, {
-    ...(sessionStore ? { store: sessionStore } : {}),
-    secret: sessionSecret || 'dev-session-secret-change-me-please-32',
+    ...(persistence.redisClient
+      ? { store: new RedisStore({ client: persistence.redisClient, prefix: 'session:' }) }
+      : {}),
+    secret: env.SESSION_SECRET,
+    // Solo se crea sesión cuando alguien se autentica.
+    saveUninitialized: false,
     cookie: {
-      maxAge: parseInt(process.env.SESSION_TTL || '86400') * 1000,
-      secure: isProduction || process.env.HTTPS_ONLY === 'true',
+      maxAge: env.SESSION_TTL * 1000,
+      secure: isProduction || env.HTTPS_ONLY,
       httpOnly: true,
-      sameSite: process.env.SAMSITE_COOKIES === 'Strict' ? 'strict' : 'lax',
+      sameSite: env.SAMSITE_COOKIES === 'Strict' ? 'strict' : 'lax',
     },
   });
 
-  // Global Error Handler
   fastify.setErrorHandler((error: FastifyError, request, reply) => {
-    fastify.log.error({
-      error,
-      url: request.url,
-      method: request.method,
-      ip: request.ip,
-    });
-
     const statusCode = error.statusCode || 500;
-    const response: Record<string, unknown> = {
-      error: error.name || 'InternalServerError',
-      message: error.message,
+    request.log[statusCode >= 500 ? 'error' : 'info']({ err: error }, 'Request failed');
+    // El detalle de un fallo interno queda en el registro, no en la respuesta.
+    const internal = statusCode >= 500 && isProduction;
+    return reply.status(statusCode).send({
+      error: internal ? 'InternalServerError' : error.name || 'InternalServerError',
+      message: internal ? 'Unexpected error' : error.message,
       statusCode,
-      timestamp: new Date().toISOString(),
-    };
+    });
+  });
 
-    if (process.env.NODE_ENV === 'development') {
-      response['stack'] = error.stack;
+  const unlimited = { config: { rateLimit: false } };
+
+  // /health: el proceso vive. /ready: además puede atender (base y Redis).
+  fastify.get('/health', unlimited, async () => ({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+  }));
+
+  fastify.get('/ready', unlimited, async (request, reply) => {
+    const entries = await Promise.all(
+      Object.entries(persistence.checks).map(async ([name, check]) => {
+        try {
+          await withTimeout(check(), 2000);
+          return [name, 'ok'];
+        } catch (error) {
+          request.log.error({ err: error }, `${name} is not ready`);
+          return [name, 'unavailable'];
+        }
+      })
+    );
+    const ready = entries.every(([, state]) => state === 'ok');
+    return reply
+      .status(ready ? 200 : 503)
+      .send({ status: ready ? 'ok' : 'unavailable', checks: Object.fromEntries(entries) });
+  });
+
+  // Las métricas revelan nombres de clientes y volumen: en producción solo se
+  // publican con token.
+  fastify.get('/metrics', unlimited, async (request, reply) => {
+    if (!env.METRICS_TOKEN && isProduction) {
+      return reply.status(404).send({ error: 'Not found', message: 'METRICS_TOKEN is not set' });
     }
-
-    reply.status(statusCode).send(response);
+    const provided = request.headers.authorization ?? '';
+    if (env.METRICS_TOKEN && !safeEqual(provided, `Bearer ${env.METRICS_TOKEN}`)) {
+      return reply.status(401).header('WWW-Authenticate', 'Bearer').send({ error: 'Unauthorized' });
+    }
+    return reply.header('Content-Type', registry.contentType).send(await registry.metrics());
   });
 
-  // Health Check
-  fastify.get('/health', async (_request, _reply) => {
-    return { status: 'ok', timestamp: new Date().toISOString() };
-  });
-
-  // Métricas Prometheus. Excluido del rate-limit para no perder scrapes.
-  fastify.get('/metrics', { config: { rateLimit: false } }, async (_request, reply) => {
-    reply.header('Content-Type', registry.contentType);
-    return registry.metrics();
-  });
-
-  // Instrumentación de latencia HTTP por método/ruta/código.
   fastify.addHook('onResponse', async (request, reply) => {
-    const route = request.routeOptions?.url || request.url;
+    // Rutas inexistentes bajo una sola etiqueta: con la URL cruda, cualquiera
+    // podría crear series de métricas sin límite.
+    const route = request.routeOptions?.url || 'unmatched';
     httpRequestDuration
       .labels(request.method, route, String(reply.statusCode))
       .observe(reply.elapsedTime / 1000);
   });
 
-  // Landing mínima para flujos SSO exitosos cuando no llega RelayState.
-  fastify.get('/dashboard', async (request, _reply) => {
-    return {
-      authenticated: Boolean(request.session?.authenticated),
-      email: request.session?.email || null,
-      idp: request.session?.idp || null,
-      status: 'ok',
-    };
-  });
-
-  // Ready Hook
-  fastify.addHook('onReady', async () => {
-    fastify.log.info('Server is ready');
-  });
-
   return fastify;
 }
 
-export async function startServer(fastify: FastifyInstance): Promise<void> {
-  const port = parseInt(process.env.PORT || '3000');
-  const host = process.env.HOST || '0.0.0.0';
-  const protocol = process.env.PROTOCOL || 'https';
-
-  await fastify.listen({ port, host });
-  fastify.log.info(`Server running at ${protocol}://${host}:${port}`);
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`No response in ${ms} ms`)), ms);
+    promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }

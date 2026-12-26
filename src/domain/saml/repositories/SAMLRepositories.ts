@@ -7,7 +7,6 @@ export interface ISAMLConfigRepository {
   getAll(): Promise<IdPConfig[]>;
   save(config: IdPConfig): Promise<void>;
   delete(idpName: string): Promise<void>;
-  updateCertificate(idpName: string, certificatePath: string): Promise<void>;
 }
 
 export interface ISessionRepository {

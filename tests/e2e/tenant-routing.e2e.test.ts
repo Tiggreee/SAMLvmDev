@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/main';
+import { mockIdP } from '../helpers/gateway';
 
 // Verifica el enrutamiento y aislamiento SAML por tenant (/saml/t/:slug/*).
 const ADMIN_KEY = 'test-admin-key-at-least-24-chars-long';
@@ -77,21 +78,13 @@ describe('Tenant SSO routing (/saml/t/:slug)', () => {
       method: 'POST',
       url: `/admin/tenants/${t.id}/idps`,
       headers: { 'x-admin-key': ADMIN_KEY },
-      payload: {
-        id: 'hooli-okta',
-        name: 'Hooli Okta',
-        entityID: 'http://www.okta.com/exkHooli',
-        singleSignOnServiceUrl: 'https://hooli.okta.com/sso/saml',
-        identifierFormat: 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
-        certificatePath: 'certificates/idp-public-certs/hooli.crt',
-        enabled: true,
-      },
+      payload: { id: 'hooli-okta', metadataXml: mockIdP('hooli').metadata },
     });
     const res = await app.inject({
       method: 'GET',
       url: `/saml/t/${t.slug}/login?idp=hooli-okta`,
     });
-    // 302 (redirect al IdP) si el IdP se registró correctamente en el validador.
-    expect([302, 400]).toContain(res.statusCode);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toContain('https://hooli.idp.test/sso?SAMLRequest=');
   });
 });

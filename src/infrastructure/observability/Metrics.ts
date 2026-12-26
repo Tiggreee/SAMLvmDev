@@ -18,19 +18,21 @@ export const httpRequestDuration = new Histogram({
   registers: [registry],
 });
 
-// Resultado de validaciones SAML, etiquetado por IdP y éxito/fallo.
-// Base para tasas de error y para facturación por autenticación.
+// Resultado de validaciones SAML, por ámbito (global o tenant) y resultado.
+// Base para tasas de error.
 export const samlValidationTotal = new Counter({
   name: 'saml_validation_total',
-  help: 'Total SAML response validations by IdP and result',
-  labelNames: ['idp', 'result'] as const,
+  help: 'Total SAML response validations by scope (global or tenant) and result',
+  labelNames: ['scope', 'result'] as const,
   registers: [registry],
 });
 
-// Sesiones autenticadas activas creadas por el gateway (aproximación en proceso).
-export const activeSessions = new Gauge({
-  name: 'saml_active_sessions',
-  help: 'Number of active authenticated sessions (in-process gauge)',
+// Vencimiento del certificado de cada IdP (segundos Unix). Permite alertar antes
+// de que un certificado vencido deje sin acceso a una empresa.
+export const idpCertificateExpiry = new Gauge({
+  name: 'saml_idp_certificate_expiry_timestamp_seconds',
+  help: 'IdP signing certificate expiry as a Unix timestamp',
+  labelNames: ['idp'] as const,
   registers: [registry],
 });
 

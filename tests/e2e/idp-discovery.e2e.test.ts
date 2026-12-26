@@ -28,7 +28,7 @@ const IDP_B = {
 };
 
 const here = dirname(fileURLToPath(import.meta.url));
-const TMP = resolve(here, '../.tmp');
+const TMP = resolve(here, '../.tmp', process.env.VITEST_POOL_ID ?? '0');
 
 function certPaths(id: string) {
   return {

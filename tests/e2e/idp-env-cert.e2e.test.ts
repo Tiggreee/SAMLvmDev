@@ -18,7 +18,7 @@ const IDP_ID = 'real-idp';
 const USER_EMAIL = 'carol@example.com';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const TMP = resolve(here, '../.tmp');
+const TMP = resolve(here, '../.tmp', process.env.VITEST_POOL_ID ?? '0');
 const idpKeyPath = resolve(TMP, 'real-idp.key');
 const idpCrtPath = resolve(TMP, 'real-idp.crt');
 

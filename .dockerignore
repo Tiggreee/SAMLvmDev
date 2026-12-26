@@ -13,3 +13,5 @@ certificates
 !.env.example
 coverage
 ops/runtime/*.md
+backups
+examples

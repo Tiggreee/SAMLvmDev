@@ -31,13 +31,6 @@ export class InMemorySAMLConfigRepository implements ISAMLConfigRepository {
   async delete(idpName: string): Promise<void> {
     this.configs.delete(idpName);
   }
-
-  async updateCertificate(idpName: string, certificatePath: string): Promise<void> {
-    const config = this.configs.get(idpName);
-    if (config) {
-      this.configs.set(idpName, { ...config, certificatePath });
-    }
-  }
 }
 
 export class InMemorySessionRepository implements ISessionRepository {

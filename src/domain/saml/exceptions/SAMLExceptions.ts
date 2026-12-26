@@ -1,6 +1,6 @@
 // Excepciones del dominio SAML
 
-export abstract class DomainException extends Error {
+export class DomainException extends Error {
   constructor(message: string, public readonly code: string) {
     super(message);
     Object.setPrototypeOf(this, DomainException.prototype);

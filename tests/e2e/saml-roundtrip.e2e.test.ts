@@ -15,7 +15,7 @@ const IDP_ENTITY_ID = 'https://mock-idp.test/metadata';
 const USER_EMAIL = 'alice@example.com';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const TMP = resolve(here, '../.tmp');
+const TMP = resolve(here, '../.tmp', process.env.VITEST_POOL_ID ?? '0');
 const idpKeyPath = resolve(TMP, 'idp.key');
 const idpCrtPath = resolve(TMP, 'idp.crt');
 
@@ -69,9 +69,9 @@ function buildReferenceSP() {
   });
 }
 
-function registerMockIdP(adapter: SAMLAdapter, entityID: string): void {
+function mockIdPConfig(entityID: string): IdPConfig {
   const idp = buildMockIdP();
-  const config: IdPConfig = {
+  return {
     id: 'mock-idp',
     name: 'Mock IdP',
     entityID,
@@ -81,7 +81,6 @@ function registerMockIdP(adapter: SAMLAdapter, entityID: string): void {
     certificateContent: idp.getMetadata(),
     enabled: true,
   };
-  adapter.registerIdP(config);
 }
 
 describe('SAML assertion round-trip (signed)', () => {
@@ -101,10 +100,10 @@ describe('SAML assertion round-trip (signed)', () => {
   });
 
   it('acepta una assertion firmada por el IdP conocido y extrae el email', async () => {
-    const adapter = new SAMLAdapter(SP_ENTITY_ID, ACS_URL);
-    registerMockIdP(adapter, IDP_ENTITY_ID);
+    const adapter = new SAMLAdapter({ spEntityId: SP_ENTITY_ID });
+    const config = mockIdPConfig(IDP_ENTITY_ID);
 
-    const result = await adapter.validateResponse(signedResponse, '', 'mock-idp');
+    const result = await adapter.validateResponse(signedResponse, config, { acsUrl: ACS_URL });
 
     expect(result.isValid).toBe(true);
     expect(result.errors).toEqual([]);
@@ -112,23 +111,23 @@ describe('SAML assertion round-trip (signed)', () => {
   });
 
   it('rechaza una respuesta manipulada (firma inválida)', async () => {
-    const adapter = new SAMLAdapter(SP_ENTITY_ID, ACS_URL);
-    registerMockIdP(adapter, IDP_ENTITY_ID);
+    const adapter = new SAMLAdapter({ spEntityId: SP_ENTITY_ID });
+    const config = mockIdPConfig(IDP_ENTITY_ID);
 
     const decoded = Buffer.from(signedResponse, 'base64').toString('utf-8');
     const tampered = decoded.replace(USER_EMAIL, 'attacker@evil.com');
     const tamperedB64 = Buffer.from(tampered, 'utf-8').toString('base64');
 
-    const result = await adapter.validateResponse(tamperedB64, '', 'mock-idp');
+    const result = await adapter.validateResponse(tamperedB64, config, { acsUrl: ACS_URL });
 
     expect(result.isValid).toBe(false);
   });
 
   it('rechaza una assertion cuyo issuer no coincide con el IdP configurado', async () => {
-    const adapter = new SAMLAdapter(SP_ENTITY_ID, ACS_URL);
-    registerMockIdP(adapter, 'https://otro-idp.test/metadata');
+    const adapter = new SAMLAdapter({ spEntityId: SP_ENTITY_ID });
+    const config = mockIdPConfig('https://otro-idp.test/metadata');
 
-    const result = await adapter.validateResponse(signedResponse, '', 'mock-idp');
+    const result = await adapter.validateResponse(signedResponse, config, { acsUrl: ACS_URL });
 
     expect(result.isValid).toBe(false);
   });

@@ -5,6 +5,7 @@
 // IdP y declarar su entityID y su URL de SSO. Es la vía de despliegue
 // "bring your own IdP".
 
+import { decodePem } from '../EnvConfig';
 import { IdPConfig } from '@shared/types/saml.types';
 
 // Construye un IdPConfig desde el entorno. Devuelve null si no hay un IdP
@@ -15,9 +16,11 @@ export function createEnvIdPConfig(
 ): IdPConfig | null {
   const entityID = env.IDP_ENTITY_ID?.trim();
   const singleSignOnServiceUrl = env.IDP_SSO_URL?.trim();
-  const certificatePath = env.IDP_CERT_PATH?.trim();
+  const certificatePath = env.IDP_CERT_PATH?.trim() ?? '';
+  // Alternativa a la ruta: el certificado (PEM o PEM en base64) en la variable.
+  const certificate = env.IDP_CERT?.trim();
 
-  if (!entityID || !singleSignOnServiceUrl || !certificatePath) {
+  if (!entityID || !singleSignOnServiceUrl || !(certificatePath || certificate)) {
     return null;
   }
 
@@ -30,6 +33,7 @@ export function createEnvIdPConfig(
       env.IDP_NAMEID_FORMAT?.trim() ||
       'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
     certificatePath,
+    ...(certificate ? { certificateContent: decodePem(certificate) } : {}),
     enabled: true,
   };
 

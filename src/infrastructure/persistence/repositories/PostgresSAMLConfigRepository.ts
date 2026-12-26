@@ -7,23 +7,6 @@ import { ISAMLConfigRepository } from '@domain/saml/repositories/SAMLRepositorie
 import { IdPConfig } from '@shared/types/saml.types';
 import { PgQueryable } from '../database/PostgresPool';
 
-export const IDP_CONFIGS_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS idp_configs (
-    id                  TEXT    PRIMARY KEY,
-    name                TEXT    NOT NULL,
-    entity_id           TEXT    NOT NULL,
-    sso_url             TEXT    NOT NULL,
-    slo_url             TEXT,
-    identifier_format   TEXT    NOT NULL,
-    certificate_path    TEXT    NOT NULL,
-    certificate_content TEXT,
-    enabled             BOOLEAN NOT NULL DEFAULT TRUE,
-    attribute_mapping   JSONB,
-    signature_algorithm TEXT,
-    digest_algorithm    TEXT
-  );
-`;
-
 interface IdPConfigRow {
   id: string;
   name: string;
@@ -37,15 +20,11 @@ interface IdPConfigRow {
   attribute_mapping: unknown;
   signature_algorithm: string | null;
   digest_algorithm: string | null;
+  tenant_id: string | null;
 }
 
 export class PostgresSAMLConfigRepository implements ISAMLConfigRepository {
   constructor(private readonly db: PgQueryable) {}
-
-  /** Crea el esquema si no existe. Idempotente. */
-  async initialize(): Promise<void> {
-    await this.db.query(IDP_CONFIGS_SCHEMA);
-  }
 
   async getByIdP(idpName: string): Promise<IdPConfig | null> {
     const result = await this.db.query(
@@ -66,8 +45,8 @@ export class PostgresSAMLConfigRepository implements ISAMLConfigRepository {
       `INSERT INTO idp_configs
          (id, name, entity_id, sso_url, slo_url, identifier_format,
           certificate_path, certificate_content, enabled, attribute_mapping,
-          signature_algorithm, digest_algorithm)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+          signature_algorithm, digest_algorithm, tenant_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        ON CONFLICT (id) DO UPDATE SET
          name = EXCLUDED.name,
          entity_id = EXCLUDED.entity_id,
@@ -79,7 +58,8 @@ export class PostgresSAMLConfigRepository implements ISAMLConfigRepository {
          enabled = EXCLUDED.enabled,
          attribute_mapping = EXCLUDED.attribute_mapping,
          signature_algorithm = EXCLUDED.signature_algorithm,
-         digest_algorithm = EXCLUDED.digest_algorithm`,
+         digest_algorithm = EXCLUDED.digest_algorithm,
+         tenant_id = EXCLUDED.tenant_id`,
       [
         config.id,
         config.name,
@@ -93,19 +73,13 @@ export class PostgresSAMLConfigRepository implements ISAMLConfigRepository {
         config.attributeMapping ? JSON.stringify(config.attributeMapping) : null,
         config.signatureAlgorithm ?? null,
         config.digestAlgorithm ?? null,
+        config.tenantId ?? null,
       ]
     );
   }
 
   async delete(idpName: string): Promise<void> {
     await this.db.query(`DELETE FROM idp_configs WHERE id = $1`, [idpName]);
-  }
-
-  async updateCertificate(idpName: string, certificatePath: string): Promise<void> {
-    await this.db.query(
-      `UPDATE idp_configs SET certificate_path = $2 WHERE id = $1`,
-      [idpName, certificatePath]
-    );
   }
 
   private mapRow(row: IdPConfigRow): IdPConfig {
@@ -124,6 +98,7 @@ export class PostgresSAMLConfigRepository implements ISAMLConfigRepository {
     if (mapping) config.attributeMapping = mapping;
     if (row.signature_algorithm !== null) config.signatureAlgorithm = row.signature_algorithm;
     if (row.digest_algorithm !== null) config.digestAlgorithm = row.digest_algorithm;
+    if (row.tenant_id !== null) config.tenantId = row.tenant_id;
     return config;
   }
 

@@ -27,6 +27,7 @@ certificates/**/*.pem
 
 # Test fixtures temporales
 tests/.tmp/
+examples/.tmp/
 
 # Database
 *.db
@@ -56,3 +57,6 @@ temp/
 
 # Generated evidence (produced on demand / in CI, not versioned)
 ops/runtime/production-go-no-go-report.md
+
+# Respaldos de la base
+backups/

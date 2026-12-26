@@ -158,7 +158,9 @@ export interface AuditLog {
 
 export interface SessionData {
   id: string;
+  // Identificador estable de la persona dentro de su IdP (ver subjectFor).
   userId: string;
+  tenantId?: string;
   idpName: string;
   email: string;
   attributes: SAMLAttributes;

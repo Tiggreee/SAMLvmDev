@@ -41,6 +41,11 @@ export async function authRoutes(
     authController.logout(request, reply)
   );
 
+  // Mensajes de logout del IdP (HTTP-Redirect), también en /saml/slo
+  register('get', '/slo', (request, reply) =>
+    authController.idpLogout(request, reply)
+  );
+
   // Opciones de login disponibles — /saml/login-options
   register('get', '/login-options', (request, reply) =>
     authController.getLoginOptions(request, reply)
@@ -50,4 +55,6 @@ export async function authRoutes(
   register('get', '/status', (request, reply) =>
     authController.getStatus(request, reply)
   );
+
+  fastify.get('/dashboard', (request, reply) => authController.getDashboard(request, reply));
 }

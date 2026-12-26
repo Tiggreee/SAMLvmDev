@@ -23,6 +23,12 @@ class FakeRedis implements RedisClientLike {
     return this.alive(key) ? this.store.get(key)!.value : null;
   }
 
+  async getDel(key: string): Promise<string | null> {
+    const value = await this.get(key);
+    this.store.delete(key);
+    return value;
+  }
+
   async set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<unknown> {
     if (options?.NX && this.alive(key)) return null;
     const expiresAt = options?.EX ? Date.now() + options.EX * 1000 : null;

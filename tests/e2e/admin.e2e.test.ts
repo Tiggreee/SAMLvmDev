@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/main';
+import { mockIdP } from '../helpers/gateway';
 
 // Ejercita el panel de administración multi-tenant sobre la app real:
 // autenticación por clave maestra, ciclo de vida de tenants y registro de IdP
@@ -80,15 +81,7 @@ describe('Admin panel (multi-tenant)', () => {
       method: 'POST',
       url: `/admin/tenants/${created.id}/idps`,
       headers: { 'x-admin-key': ADMIN_KEY },
-      payload: {
-        id: 'globex-okta',
-        name: 'Globex Okta',
-        entityID: 'http://www.okta.com/exkGlobex',
-        singleSignOnServiceUrl: 'https://globex.okta.com/sso/saml',
-        identifierFormat: 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
-        certificatePath: 'certificates/idp-public-certs/globex.crt',
-        enabled: true,
-      },
+      payload: { id: 'globex-okta', metadataXml: mockIdP('globex').metadata },
     });
     expect(idp.statusCode).toBe(201);
     expect(idp.json().tenantId).toBe(created.id);

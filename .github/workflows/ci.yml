@@ -13,6 +13,22 @@ jobs:
   build-and-gates:
     name: Build and governance gates
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -30,6 +46,12 @@ jobs:
 
       - name: Build server
         run: npm run build:server
+
+      - name: Typecheck (includes the demo)
+        run: npm run typecheck
+
+      - name: Dependency audit
+        run: npm audit --audit-level=moderate
 
       - name: Lint
         run: npm run lint
@@ -49,6 +71,13 @@ jobs:
         run: npm run test:integration
         env:
           NODE_ENV: test
+
+      - name: Live tests (PostgreSQL and Redis)
+        run: npm run test:live
+        env:
+          NODE_ENV: test
+          TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/test
+          TEST_REDIS_URL: redis://localhost:6379
 
       - name: Governance - Copilot agents watch-only
         run: npm run check:copilot:agents
