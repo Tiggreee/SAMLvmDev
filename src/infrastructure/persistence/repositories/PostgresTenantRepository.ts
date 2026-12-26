@@ -7,18 +7,6 @@ import { ITenantRepository } from '@domain/saml/repositories/ITenantRepository';
 import { Tenant } from '@shared/types/saml.types';
 import { PgQueryable } from '../database/PostgresPool';
 
-export const TENANTS_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS tenants (
-    id                 TEXT        PRIMARY KEY,
-    name               TEXT        NOT NULL,
-    slug               TEXT        NOT NULL UNIQUE,
-    api_key_hash       TEXT        NOT NULL,
-    enabled            BOOLEAN     NOT NULL DEFAULT TRUE,
-    created_at         TIMESTAMPTZ NOT NULL,
-    stripe_customer_id TEXT
-  );
-`;
-
 interface TenantRow {
   id: string;
   name: string;
@@ -31,10 +19,6 @@ interface TenantRow {
 
 export class PostgresTenantRepository implements ITenantRepository {
   constructor(private readonly db: PgQueryable) {}
-
-  async initialize(): Promise<void> {
-    await this.db.query(TENANTS_SCHEMA);
-  }
 
   async save(tenant: Tenant): Promise<void> {
     await this.db.query(

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { PostgresAuditLogRepository } from '../../src/infrastructure/persistence/repositories/PostgresAuditLogRepository';
+import { runMigrations } from '../../src/infrastructure/persistence/database/Migrations';
 import type { PgQueryable } from '../../src/infrastructure/persistence/database/PostgresPool';
 import type { AuditLog } from '../../src/shared/types/saml.types';
 
@@ -31,8 +32,9 @@ describe('PostgresAuditLogRepository (pg-mem)', () => {
   let repo: PostgresAuditLogRepository;
 
   beforeEach(async () => {
-    repo = new PostgresAuditLogRepository(makeDb());
-    await repo.initialize();
+    const db = makeDb();
+    await runMigrations(db);
+    repo = new PostgresAuditLogRepository(db);
   });
 
   it('persiste y recupera un log por userId', async () => {

@@ -1,116 +1,104 @@
-// Caso de Uso: Procesar SAML Response
+// Caso de uso: validar la respuesta SAML y abrir la sesión.
+//
+// Es el único lugar que registra el resultado del login en auditoría. El uso
+// facturable se cuenta desde esos registros: un login, un registro.
 
-import { randomUUID } from 'crypto';
-import {
-  InvalidSAMLResponseException,
-} from '../exceptions/SAMLExceptions';
-import { ISAMLConfigRepository, ISessionRepository, IAuditLogRepository } from '../repositories/SAMLRepositories';
+import { createHash, randomUUID } from 'crypto';
+import { InvalidSAMLResponseException } from '../exceptions/SAMLExceptions';
+import { ISessionRepository, IAuditLogRepository } from '../repositories/SAMLRepositories';
 import { ISAMLValidator } from '../ports/ISAMLValidator';
-import { SAMLAttributes } from '@shared/types/saml.types';
+import { IdPConfig, SessionData } from '@shared/types/saml.types';
+
+export interface ProcessSAMLResponseInput {
+  samlResponse: string;
+  idpConfig: IdPConfig;
+  acsUrl: string;
+  expectedRequestId?: string;
+  ipAddress: string;
+  userAgent: string;
+}
+
+// Identifica a una persona por su IdP y su NameID. El correo solo no basta: dos
+// empresas pueden declarar el mismo, y no deben confundirse entre sí.
+export function subjectFor(idpId: string, nameID: string): string {
+  return createHash('sha256').update(JSON.stringify([idpId, nameID])).digest('base64url');
+}
 
 export class ProcessSAMLResponse {
   constructor(
-    private samlConfigRepository: ISAMLConfigRepository,
     private sessionRepository: ISessionRepository,
     private auditLogRepository: IAuditLogRepository,
-    private samlValidator: ISAMLValidator
+    private samlValidator: ISAMLValidator,
+    private sessionTtlSeconds: number
   ) {}
 
-  async execute(
-    encodedSAMLResponse: string,
-    idpName: string,
-    ipAddress: string,
-    userAgent: string,
-    expectedRequestId?: string
-  ): Promise<{
-    sessionId: string;
-    userId: string;
-    attributes: SAMLAttributes;
-  }> {
+  async execute(input: ProcessSAMLResponseInput): Promise<SessionData> {
+    const { idpConfig, ipAddress, userAgent } = input;
+    const audit = { idpName: idpConfig.id, ipAddress, userAgent };
     try {
-      // Obtener config del IdP
-      const idpConfig = await this.samlConfigRepository.getByIdP(idpName);
-      if (!idpConfig) {
-        throw new InvalidSAMLResponseException(`Unknown IdP: ${idpName}`);
-      }
-
-      // Validar la respuesta SAML con el validador real (firma, issuer,
-      // audiencia y temporalidad se verifican en la infraestructura samlify).
-      const validation = await this.samlValidator.validateResponse(
-        encodedSAMLResponse,
-        '',
-        idpName,
-        expectedRequestId
-      );
-
-      if (!validation.isValid || !validation.attributes) {
-        throw new InvalidSAMLResponseException(
-          validation.errors.length > 0
-            ? validation.errors.join('; ')
-            : 'SAML Response validation failed'
-        );
-      }
-
-      const attributes = validation.attributes;
-      if (!validation.assertionId || !validation.assertionExpiresAt ||
-        !(await this.sessionRepository.reserveAssertion(idpName, validation.assertionId, validation.assertionExpiresAt))) {
-        throw new InvalidSAMLResponseException('SAML assertion has already been used');
-      }
-
-      // Crear sesión
-      const sessionId = this.generateSessionId();
-      const userId = attributes.email; // O el nameID según tu lógica
-
-      // Persistir sesión
-      await this.sessionRepository.save({
-        id: sessionId,
-        userId,
-        idpName,
-        email: attributes.email,
-        attributes,
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        lastActivityAt: new Date(),
-        ipAddress,
-        userAgent,
-      });
-
-      // Auditoría
+      const session = await this.openSession(input);
       await this.auditLogRepository.save({
-        id: this.generateAuditId(),
+        ...audit,
+        id: randomUUID(),
         timestamp: new Date(),
         eventType: 'LOGIN_SUCCESS',
-        userId,
-        idpName,
-        ipAddress,
-        userAgent,
+        userId: session.email,
         status: 'SUCCESS',
-        details: { sessionId },
+        details: { sessionId: session.id },
       });
-
-      return { sessionId, userId, attributes };
+      return session;
     } catch (error) {
-      // Auditoría de error
       await this.auditLogRepository.save({
-        id: this.generateAuditId(),
+        ...audit,
+        id: randomUUID(),
         timestamp: new Date(),
         eventType: 'LOGIN_FAILURE',
-        idpName,
-        ipAddress,
-        userAgent,
         status: 'FAILURE',
         errorMessage: error instanceof Error ? error.message : 'Unknown error',
       });
-
       throw error;
     }
   }
 
-  private generateSessionId(): string {
-    return randomUUID();
-  }
+  private async openSession(input: ProcessSAMLResponseInput): Promise<SessionData> {
+    const { idpConfig } = input;
+    const validation = await this.samlValidator.validateResponse(input.samlResponse, idpConfig, {
+      acsUrl: input.acsUrl,
+      expectedRequestId: input.expectedRequestId,
+    });
+    const { attributes, assertionId, assertionExpiresAt } = validation;
+    if (!validation.isValid || !attributes || !assertionId || !assertionExpiresAt) {
+      throw new InvalidSAMLResponseException(
+        validation.errors.join('; ') || 'SAML Response validation failed'
+      );
+    }
 
-  private generateAuditId(): string {
-    return randomUUID();
+    // Cada assertion se acepta una sola vez, aunque siga vigente.
+    const firstUse = await this.sessionRepository.reserveAssertion(
+      idpConfig.id,
+      assertionId,
+      assertionExpiresAt
+    );
+    if (!firstUse) {
+      throw new InvalidSAMLResponseException('SAML assertion has already been used');
+    }
+
+    const now = new Date();
+    const session: SessionData = {
+      id: randomUUID(),
+      userId: subjectFor(idpConfig.id, attributes.nameID),
+      tenantId: idpConfig.tenantId,
+      idpName: idpConfig.id,
+      email: attributes.email,
+      attributes,
+      sessionIndex: validation.sessionIndex,
+      createdAt: now,
+      expiresAt: new Date(now.getTime() + this.sessionTtlSeconds * 1000),
+      lastActivityAt: now,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+    };
+    await this.sessionRepository.save(session);
+    return session;
   }
 }

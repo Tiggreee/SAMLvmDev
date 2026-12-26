@@ -8,6 +8,7 @@ import { createClient } from 'redis';
 
 export interface RedisClientLike {
   get(key: string): Promise<string | null>;
+  getDel(key: string): Promise<string | null>;
   set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<unknown>;
   del(key: string | string[]): Promise<number>;
   sAdd(key: string, member: string): Promise<number>;
@@ -39,6 +40,7 @@ export function buildRedisUrl(): string {
 
 export interface ConnectedRedis {
   client: RedisClientLike;
+  ping(): Promise<unknown>;
   close(): Promise<void>;
 }
 
@@ -47,10 +49,24 @@ export interface ConnectedRedis {
  * decide el comportamiento (obligatorio en producción, degradable en dev).
  */
 export async function connectRedis(url: string): Promise<ConnectedRedis> {
-  const client = createClient({ url });
+  // En el arranque se falla de inmediato; después de la primera conexión se
+  // reintenta indefinidamente con espera creciente (máximo 3 s).
+  let connectedOnce = false;
+  const client = createClient({
+    url,
+    socket: {
+      reconnectStrategy: (retries) =>
+        connectedOnce ? Math.min(retries * 100, 3000) : new Error('Redis no disponible'),
+    },
+  });
+  // Sin este manejador, un corte de Redis terminaría el proceso. El cliente se
+  // reconecta solo; mientras tanto /ready responde 503.
+  client.on('error', (error: Error) => console.error('Redis:', error.message));
   await client.connect();
+  connectedOnce = true;
   return {
     client: client as unknown as RedisClientLike,
+    ping: () => client.ping(),
     close: () => client.quit().then(() => undefined),
   };
 }

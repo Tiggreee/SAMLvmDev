@@ -17,7 +17,7 @@ const IDP_NAME = 'mock-idp';
 const USER_EMAIL = 'alice@example.com';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const TMP = resolve(here, '../.tmp');
+const TMP = resolve(here, '../.tmp', process.env.VITEST_POOL_ID ?? '0');
 const idpKeyPath = resolve(TMP, 'idp.key');
 const idpCrtPath = resolve(TMP, 'idp.crt');
 

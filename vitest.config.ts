@@ -9,6 +9,7 @@ export default defineConfig({
     environment: 'node',
     include: ['tests/**/*.test.ts'],
     hookTimeout: 20000,
+    setupFiles: ['tests/setup.ts'],
   },
   resolve: {
     alias: {

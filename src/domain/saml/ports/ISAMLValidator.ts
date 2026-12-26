@@ -1,18 +1,19 @@
-// Puerto de dominio: validación de respuestas SAML.
-// La infraestructura (SAMLAdapter con samlify) implementa este contrato,
-// de modo que el dominio no depende de la librería SAML concreta.
+// Puerto de dominio: lo que el dominio necesita del motor SAML.
+// La infraestructura (samlify) lo implementa; el dominio no conoce la librería.
 
-import { SAMLValidationResult } from '@shared/types/saml.types';
+import { IdPConfig, SAMLValidationResult } from '@shared/types/saml.types';
+
+export interface ValidateResponseOptions {
+  // URL exacta donde se recibió la respuesta. Debe coincidir con el Recipient.
+  acsUrl: string;
+  // ID de la AuthnRequest enviada; ausente en el flujo iniciado por el IdP.
+  expectedRequestId?: string;
+}
 
 export interface ISAMLValidator {
-  /**
-   * Valida una SAML Response codificada (base64) proveniente del IdP indicado.
-   * Debe verificar firma, issuer, audiencia y temporalidad.
-   */
   validateResponse(
     encodedSAMLResponse: string,
-    relayState: string,
-    idpName: string,
-    expectedRequestId?: string
+    idpConfig: IdPConfig,
+    options: ValidateResponseOptions
   ): Promise<SAMLValidationResult>;
 }

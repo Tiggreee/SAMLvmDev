@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { PostgresSAMLConfigRepository } from '../../src/infrastructure/persistence/repositories/PostgresSAMLConfigRepository';
+import { runMigrations } from '../../src/infrastructure/persistence/database/Migrations';
 import type { PgQueryable } from '../../src/infrastructure/persistence/database/PostgresPool';
 import type { IdPConfig } from '../../src/shared/types/saml.types';
 
@@ -29,8 +30,9 @@ describe('PostgresSAMLConfigRepository (pg-mem)', () => {
   let repo: PostgresSAMLConfigRepository;
 
   beforeEach(async () => {
-    repo = new PostgresSAMLConfigRepository(makeDb());
-    await repo.initialize();
+    const db = makeDb();
+    await runMigrations(db);
+    repo = new PostgresSAMLConfigRepository(db);
   });
 
   it('guarda y recupera una config por id', async () => {
@@ -80,13 +82,11 @@ describe('PostgresSAMLConfigRepository (pg-mem)', () => {
     expect(all.map((c) => c.id)).toEqual(['azure-ad', 'okta']);
   });
 
-  it('updateCertificate cambia solo la ruta del certificado', async () => {
-    await repo.save(makeConfig());
-    await repo.updateCertificate('okta', './certificates/idp-public-certs/okta-new.crt');
+  it('conserva el tenant al que pertenece el IdP', async () => {
+    await repo.save(makeConfig({ tenantId: 't1' }));
 
-    const found = await repo.getByIdP('okta');
-    expect(found!.certificatePath).toBe('./certificates/idp-public-certs/okta-new.crt');
-    expect(found!.entityID).toBe('https://dev.okta.com');
+    expect((await repo.getByIdP('okta'))!.tenantId).toBe('t1');
+    expect((await repo.getAll())[0].tenantId).toBe('t1');
   });
 
   it('delete elimina la config', async () => {

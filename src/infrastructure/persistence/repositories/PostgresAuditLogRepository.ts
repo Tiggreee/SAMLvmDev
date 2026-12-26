@@ -6,7 +6,7 @@
 
 import { IAuditLogRepository } from '@domain/saml/repositories/SAMLRepositories';
 import { AuditLog } from '@shared/types/saml.types';
-import { PgQueryable, AUDIT_LOGS_SCHEMA } from '../database/PostgresPool';
+import { PgQueryable } from '../database/PostgresPool';
 
 interface AuditLogRow {
   id: string;
@@ -23,13 +23,6 @@ interface AuditLogRow {
 
 export class PostgresAuditLogRepository implements IAuditLogRepository {
   constructor(private readonly db: PgQueryable) {}
-
-  /**
-   * Crea el esquema si no existe. Idempotente; seguro de llamar en el arranque.
-   */
-  async initialize(): Promise<void> {
-    await this.db.query(AUDIT_LOGS_SCHEMA);
-  }
 
   async save(log: AuditLog): Promise<void> {
     await this.db.query(

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Accesos por empresa</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/admin/console/console.css">
+  <script type="module" src="/admin/console/console.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>Accesos por empresa</h1>
+    <button id="logout" class="quiet" hidden>Salir</button>
+  </header>
+
+  <p id="notice" class="notice" role="status" hidden></p>
+
+  <main id="login" class="choose" hidden>
+    <h2>Abrir el tablero</h2>
+    <p>Usa la clave definida en <code>ADMIN_API_KEY</code>.</p>
+    <form id="login-form">
+      <label>Clave de administración
+        <input name="key" type="password" autocomplete="current-password" required>
+      </label>
+      <button>Abrir</button>
+    </form>
+  </main>
+
+  <main id="board" class="board" hidden>
+    <nav aria-label="Empresas">
+      <form id="tenant-form" class="inline">
+        <label>Nueva empresa
+          <input name="name" required maxlength="120" placeholder="Acme S.A." autocomplete="off">
+        </label>
+        <button>Agregar</button>
+      </form>
+      <ul id="tenants" class="hooks"></ul>
+      <p id="tenants-empty" class="empty" hidden>Todavía no hay empresas. Agrega la primera con su nombre.</p>
+    </nav>
+    <section id="detail" aria-live="polite">
+      <p class="empty">Elige una empresa para ver sus accesos.</p>
+    </section>
+  </main>
+
+  <template id="detail-template">
+    <header class="tenant-head">
+      <h2 data-name></h2>
+      <p><span data-state class="state"></span> <span data-usage></span></p>
+      <button data-toggle class="quiet"></button>
+    </header>
+
+    <section class="sheet">
+      <h3>1. Datos para el área de sistemas de la empresa</h3>
+      <p>Con esto dan de alta este servicio en Okta, Entra ID, Google u otro proveedor.</p>
+      <dl data-sheet></dl>
+    </section>
+
+    <section>
+      <h3>2. Proveedor de identidad</h3>
+      <div class="scroll" tabindex="0" role="region" aria-label="Proveedores de identidad">
+        <table>
+          <thead><tr><th>Nombre</th><th>Identificador</th><th>Certificado</th><th><span class="hidden">Acciones</span></th></tr></thead>
+          <tbody data-idps></tbody>
+        </table>
+      </div>
+      <p data-idps-empty class="empty" hidden>Falta la metadata de la empresa. Sin ella nadie puede entrar.</p>
+      <details>
+        <summary>Agregar o actualizar proveedor</summary>
+        <form data-idp-form>
+          <label>Nombre <input name="name" required maxlength="120" placeholder="Okta de la empresa"></label>
+          <label>Identificador
+            <input name="id" required pattern="[a-z0-9][a-z0-9\-]{0,63}" aria-describedby="idp-id-help" autocomplete="off">
+            <small id="idp-id-help">Minúsculas, números y guiones. Repetir uno existente lo actualiza.</small>
+          </label>
+          <label>URL de la metadata <input name="metadataUrl" type="url" placeholder="https://…"></label>
+          <label>O el XML de la metadata <textarea name="metadataXml" rows="5" spellcheck="false"></textarea></label>
+          <button>Guardar proveedor</button>
+        </form>
+      </details>
+    </section>
+
+    <section>
+      <h3>3. Aplicaciones que usan este acceso</h3>
+      <div class="scroll" tabindex="0" role="region" aria-label="Aplicaciones">
+        <table>
+          <thead><tr><th>Nombre</th><th>client_id</th><th>Regresa a</th><th><span class="hidden">Acciones</span></th></tr></thead>
+          <tbody data-clients></tbody>
+        </table>
+      </div>
+      <p data-clients-empty class="empty" hidden>Ninguna aplicación conectada por OpenID Connect.</p>
+      <details>
+        <summary>Conectar aplicación</summary>
+        <form data-client-form>
+          <label>Nombre <input name="name" required maxlength="120"></label>
+          <label>Direcciones de regreso tras entrar
+            <textarea name="redirectUris" rows="2" required spellcheck="false" placeholder="https://app.ejemplo.com/callback"></textarea>
+            <small>Una por línea. Deben coincidir exactamente.</small>
+          </label>
+          <label>Direcciones de regreso tras salir
+            <textarea name="postLogoutRedirectUris" rows="2" spellcheck="false"></textarea>
+            <small>Opcional, una por línea.</small>
+          </label>
+          <button>Conectar aplicación</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="danger">
+      <button data-delete class="quiet">Borrar empresa</button>
+    </section>
+  </template>
+
+  <dialog id="secret" aria-labelledby="secret-title">
+    <h2 id="secret-title">Guarda este secreto ahora</h2>
+    <p>No se vuelve a mostrar. Si se pierde, conecta la aplicación de nuevo.</p>
+    <dl id="secret-values"></dl>
+    <form method="dialog"><button>Ya lo guardé</button></form>
+  </dialog>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <form method="dialog" class="inline">
+      <button value="cancel" class="quiet" autofocus>Cancelar</button>
+      <button value="ok" id="confirm-ok" class="alarm"></button>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,618 +1,475 @@
-// Adaptador SAML Core - Implementación con samlify
+// Adaptador SAML (samlify).
+//
+// No guarda estado de los IdP: cada operación recibe la configuración leída de
+// la base de datos. Así un IdP dado de alta, cambiado o deshabilitado surte
+// efecto de inmediato en todas las instancias y sobrevive a los reinicios.
 
 import samlify from 'samlify';
 import { DOMParser } from '@xmldom/xmldom';
-import { randomUUID } from 'crypto';
+import { randomUUID, X509Certificate } from 'crypto';
 import { readFileSync } from 'fs';
 import { deflateRawSync, inflateRawSync } from 'zlib';
-import { InvalidSAMLResponseException } from '@domain/saml/exceptions/SAMLExceptions';
-import { ISAMLValidator } from '@domain/saml/ports/ISAMLValidator';
+import {
+  IdPConfigurationException,
+  InvalidSAMLResponseException,
+} from '@domain/saml/exceptions/SAMLExceptions';
+import { ISAMLValidator, ValidateResponseOptions } from '@domain/saml/ports/ISAMLValidator';
 import { SAMLAttributes, IdPConfig, SAMLValidationResult } from '@shared/types/saml.types';
 
-const { ServiceProvider, IdentityProvider, Constants } = samlify;
+const { ServiceProvider, IdentityProvider, Constants, SamlLib } = samlify;
 
-// samlify exige un validador de esquema configurado: sin él, parseLoginResponse
-// rechaza toda respuesta SAML. Validamos la buena formación del XML con un parser
-// seguro; la protección XXE y la verificación criptográfica de la firma las realiza
-// samlify. En despliegues regulados puede sustituirse por un validador XSD estricto.
+const ASSERTION_NS = 'urn:oasis:names:tc:SAML:2.0:assertion';
+const EMAIL_NAMEID = 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress';
+
+// samlify exige un validador de esquema. Aquí se comprueba que el XML esté bien
+// formado y que no traiga DOCTYPE (un mensaje SAML legítimo nunca lo incluye).
 samlify.setSchemaValidator({
-  validate: (xml: string): Promise<string> => {
-    try {
-      const doc = new DOMParser().parseFromString(xml, 'text/xml');
-      const root = doc && doc.documentElement;
-      if (!root || root.getElementsByTagName('parsererror').length > 0) {
-        return Promise.reject(new Error('Malformed SAML XML'));
-      }
-      return Promise.resolve('SUCCESS_VALIDATE_XML');
-    } catch (error) {
-      return Promise.reject(
-        error instanceof Error ? error : new Error('Invalid SAML XML')
-      );
+  validate: async (xml: string): Promise<string> => {
+    if (/<!DOCTYPE/i.test(xml)) {
+      throw new Error('DOCTYPE is not allowed in SAML messages');
     }
+    const root = new DOMParser().parseFromString(xml, 'text/xml')?.documentElement;
+    if (!root || root.getElementsByTagName('parsererror').length > 0) {
+      throw new Error('Malformed SAML XML');
+    }
+    return 'SUCCESS_VALIDATE_XML';
   },
 });
 
+export interface SAMLAdapterOptions {
+  spEntityId: string;
+  cert?: string;
+  key?: string;
+  clockSkewSeconds?: number;
+  encryptAssertions?: boolean;
+  signAuthnRequests?: boolean;
+}
+
+export interface SPEndpoints {
+  acsUrl: string;
+  sloUrl: string;
+}
+
+export interface IdPDetails {
+  entityID: string;
+  singleSignOnServiceUrl: string;
+  singleLogoutServiceUrl?: string;
+  certificateExpiresAt: Date;
+}
+
+// Nombres de atributo que se prueban, en orden, cuando el IdP no tiene un mapeo
+// propio o el mapeo no encontró nada.
+const WS_CLAIMS = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims';
+const MS_CLAIMS = 'http://schemas.microsoft.com/ws/2008/06/identity/claims';
+const DEFAULT_ATTRIBUTES: Record<string, string[]> = {
+  email: [`${WS_CLAIMS}/emailaddress`, 'email', 'mail'],
+  givenName: [`${WS_CLAIMS}/givenname`, 'firstName', 'givenName'],
+  surname: [`${WS_CLAIMS}/surname`, 'lastName', 'sn'],
+  groups: ['http://schemas.xmlsoap.org/claims/Group', `${MS_CLAIMS}/groups`, 'groups'],
+  roles: [`${WS_CLAIMS}/role`, `${MS_CLAIMS}/role`, 'roles'],
+};
+
+// samlify no publica tipos para sus instancias ni para el resultado de extraer
+// una respuesta; se tratan como opacos dentro de este archivo.
+/* eslint-disable @typescript-eslint/no-explicit-any */
 export class SAMLAdapter implements ISAMLValidator {
-  // samlify no publica tipos para sus instancias de SP/IdP; se tratan como
-  // opacas y solo se invocan a través de su API en la frontera de este adaptador.
-  /* eslint-disable @typescript-eslint/no-explicit-any */
-  private sp: any;
-  private idps: Map<string, any> = new Map();
-  /* eslint-enable @typescript-eslint/no-explicit-any */
-  private spCert: string = '';
-  private spKey: string = '';
+  private readonly clockSkewMs: number;
 
-  constructor(
-    private spEntityId: string,
-    private acsUrl: string,
-    private sloUrl?: string,
-    certPath?: string,
-    keyPath?: string
-  ) {
-    this.loadCertificates(certPath, keyPath);
-    this.initializeServiceProvider();
+  constructor(private readonly options: SAMLAdapterOptions) {
+    this.clockSkewMs = (options.clockSkewSeconds ?? 60) * 1000;
   }
 
-  private loadCertificates(certPath?: string, keyPath?: string): void {
-    try {
-      this.spCert = readFileSync(certPath || process.env.SAML_SP_CERT_PATH || 'certificates/sp.crt', 'utf-8');
-      this.spKey = readFileSync(keyPath || process.env.SAML_SP_KEY_PATH || 'certificates/sp.key', 'utf-8');
-    } catch {
-      console.warn('Certificates not found, will use self-signed for development');
-      // En producción, esto debería fallar. En desarrollo, los generaremos.
+  // --- Login ---------------------------------------------------------------
+
+  createLoginRequest(
+    idpConfig: IdPConfig,
+    endpoints: SPEndpoints
+  ): { redirectUrl: string; relayState: string; requestId: string } {
+    const idp = this.buildIdentityProvider(idpConfig);
+    // El IdP puede exigir solicitudes firmadas en su metadata.
+    const sign = this.options.signAuthnRequests || idp.entityMeta.isWantAuthnRequestsSigned();
+    if (sign) {
+      this.requireKey();
+      idp.entityMeta.isWantAuthnRequestsSigned = () => true;
     }
-  }
-
-  private initializeServiceProvider(): void {
-    // El cifrado de assertions es opcional (la confidencialidad ya la aporta TLS).
-    // La firma de assertions es obligatoria. El cifrado se habilita explícitamente
-    // y solo entonces se publica el certificado de cifrado en el metadata.
-    const encryptAssertions = process.env.SAML_ENCRYPT_ASSERTIONS === 'true';
-    // Muchos IdP (como Okta por defecto) no esperan AuthnRequests firmadas.
-    // Se puede activar explícitamente por entorno cuando el tenant lo requiera.
-    const signAuthnRequests = process.env.SAML_SIGN_AUTHN_REQUESTS === 'true';
-
-    this.sp = ServiceProvider({
-      metadata: this.generateSPMetadata(),
-      privateKey: this.spKey,
-      authnRequestsSigned: signAuthnRequests,
-      isAssertionEncrypted: encryptAssertions,
-      ...(encryptAssertions ? { encPrivateKey: this.spKey } : {}),
-      wantAssertionsSigned: true,
-      requestSignatureAlgorithm: Constants.algorithms.signature.RSA_SHA256,
-    });
-  }
-
-  registerIdP(idpConfig: IdPConfig): void {
-    try {
-      const idp = this.buildIdentityProvider(idpConfig);
-
-      this.idps.set(idpConfig.id, {
-        idp,
-        config: idpConfig,
-      });
-    } catch (error) {
-      throw new InvalidSAMLResponseException(
-        `Failed to register IdP ${idpConfig.id}: ${error instanceof Error ? error.message : 'Unknown error'}`
-      );
-    }
-  }
-
-  // Resuelve a qué IdP registrado pertenece una respuesta SAML leyendo el
-  // emisor (Issuer) de la assertion y casándolo contra el entityID de los IdP
-  // conocidos. Permite el flujo IdP-initiated y un único ACS multi-tenant: el
-  // IdP correcto se descubre a partir de la propia respuesta, sin necesidad de
-  // recibir el parámetro `idp` por query ni de una sesión previa.
-  //
-  // Soporta fuzzy matching para testing: si el Issuer viene de la misma familia
-  // de IdP (ej: múltiples instancias Okta), se acepta. Esto es seguro porque la
-  // firma de la Assertion aún se valida con el certificado registrado.
-  //
-  // No verifica la firma (eso lo hace validateSAMLResponse después con el IdP
-  // ya resuelto): solo inspecciona el XML para enrutar. Una respuesta cuyo
-  // Issuer no coincida con ningún IdP registrado devuelve null y el llamador
-  // debe rechazarla.
-  resolveIdPByIssuer(encodedSAMLResponse: string): string | null {
-    const issuer = this.extractIssuer(encodedSAMLResponse);
-    if (!issuer) {
-      return null;
-    }
-
-    // Búsqueda 1: coincidencia exacta
-    for (const [id, { config }] of this.idps) {
-      if (config.entityID === issuer) {
-        return id;
-      }
-    }
-
-    // Búsqueda 2: fuzzy match (misma familia de IdP, ej: Okta test instances)
-    // Solo activo cuando OIN_TEST_MODE=true; off por defecto en producción.
-    if (process.env.OIN_TEST_MODE === 'true') {
-      for (const [id, { config }] of this.idps) {
-        if (this.isFuzzyIssuerMatch(config.entityID, issuer)) {
-          return id;
-        }
-      }
-    }
-
-    return null;
-  }
-
-  // Variante multi-tenant: resuelve el IdP emisor considerando únicamente el
-  // conjunto de IdP permitidos (los de un tenant). Garantiza aislamiento: una
-  // respuesta de un IdP de otro tenant no valida en el ACS de este tenant.
-  resolveIdPByIssuerScoped(
-    encodedSAMLResponse: string,
-    allowedIdpIds: string[]
-  ): string | null {
-    const issuer = this.extractIssuer(encodedSAMLResponse);
-    if (!issuer) {
-      return null;
-    }
-    const allowed = new Set(allowedIdpIds);
-
-    for (const [id, { config }] of this.idps) {
-      if (allowed.has(id) && config.entityID === issuer) {
-        return id;
-      }
-    }
-
-    if (process.env.OIN_TEST_MODE === 'true') {
-      for (const [id, { config }] of this.idps) {
-        if (allowed.has(id) && this.isFuzzyIssuerMatch(config.entityID, issuer)) {
-          return id;
-        }
-      }
-    }
-
-    return null;
-  }
-
-  // Devuelve el tenantId asociado a un IdP registrado, o null si es global.
-  getIdPTenant(idpName: string): string | null {
-    return this.idps.get(idpName)?.config.tenantId ?? null;
-  }
-
-  // Determina si dos Issuers pertenecen a la misma familia de IdP.
-  // Para Okta: ambos tienen patrón http(s)://www.okta.com/exk*
-  // Esto permite aceptar instancias temporales del OIN tester que comparten
-  // tenant pero tienen un exk-ID diferente al registrado en producción.
-  private isFuzzyIssuerMatch(configEntityID: string, samlIssuer: string): boolean {
-    const oktaPattern = /^https?:\/\/www\.okta\.com\/exk[a-zA-Z0-9]+$/i;
-    return oktaPattern.test(configEntityID) && oktaPattern.test(samlIssuer);
-  }
-
-  private extractIssuer(encodedSAMLResponse: string): string | null {
-    let xml: string;
-    try {
-      xml = Buffer.from(encodedSAMLResponse, 'base64').toString('utf-8');
-    } catch {
-      return null;
-    }
-
-    let doc: Document | null;
-    try {
-      doc = new DOMParser().parseFromString(xml, 'text/xml');
-    } catch {
-      return null;
-    }
-
-    if (!doc || !doc.documentElement) {
-      return null;
-    }
-
-    // El Issuer de nivel Response identifica al IdP emisor. Aceptamos cualquier
-    // prefijo de namespace (saml:Issuer, Issuer, etc.) buscando por nombre local.
-    const issuers = doc.getElementsByTagNameNS(
-      'urn:oasis:names:tc:SAML:2.0:assertion',
-      'Issuer'
-    );
-    const issuerNode =
-      issuers.length > 0 ? issuers[0] : doc.getElementsByTagName('Issuer')[0];
-
-    const value = issuerNode?.textContent?.trim();
-    return value ? value : null;
-  }
-
-  // Extrae el primer certificado de firma X.509 embebido en un SAMLResponse
-  // base64. Lo usa validateSAMLResponse para construir un IdP temporal cuando
-  // la instancia OIN trae un certificado distinto al registrado (fuzzy match).
-  private extractSigningCertFromResponse(encodedSAMLResponse: string): string | null {
-    let xml: string;
-    try {
-      xml = Buffer.from(encodedSAMLResponse, 'base64').toString('utf-8');
-    } catch {
-      return null;
-    }
-
-    let doc: Document | null;
-    try {
-      doc = new DOMParser().parseFromString(xml, 'text/xml');
-    } catch {
-      return null;
-    }
-
-    if (!doc || !doc.documentElement) {
-      return null;
-    }
-
-    const certs = doc.getElementsByTagNameNS(
-      'http://www.w3.org/2000/09/xmldsig#',
-      'X509Certificate'
-    );
-    if (certs.length === 0) {
-      return null;
-    }
-
-    // Eliminar espacios/saltos de línea que Okta añade al PEM embebido
-    const raw = certs[0].textContent?.replace(/\s+/g, '') || '';
-    return raw || null;
-  }
-
-  // Construye el IdentityProvider de samlify a partir del material disponible.
-  // Un IdP real (Okta, Azure AD, etc.) entrega típicamente o bien su metadata
-  // SAML completo (XML con EntityDescriptor) o bien un certificado de firma
-  // X.509 acompañado de su entityID y su URL de SSO. Soportamos ambos:
-  //  - metadata XML: se pasa tal cual a samlify.
-  //  - certificado de firma: se reconstruye el IdP desde sus componentes.
-  // El retorno es una instancia opaca de samlify (sin tipos publicados).
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private buildIdentityProvider(idpConfig: IdPConfig): any {
-    const material = this.loadIdPMetadata(idpConfig).trim();
-
-    if (material.includes('EntityDescriptor')) {
-      return IdentityProvider({ metadata: material });
-    }
-
-    // El material es un certificado de firma pelado (PEM/base64). Necesitamos
-    // los datos de protocolo que un IdP real publica junto a su certificado.
-    if (!idpConfig.entityID || !idpConfig.singleSignOnServiceUrl) {
-      throw new Error(
-        'IdP configured with a bare signing certificate requires entityID and singleSignOnServiceUrl'
-      );
-    }
-
-    const ssoServices = [
-      {
-        Binding: Constants.namespace.binding.redirect,
-        Location: idpConfig.singleSignOnServiceUrl,
-      },
-      {
-        Binding: Constants.namespace.binding.post,
-        Location: idpConfig.singleSignOnServiceUrl,
-      },
-    ];
-
-    const sloServices = idpConfig.singleLogoutServiceUrl
-      ? [
-          {
-            Binding: Constants.namespace.binding.redirect,
-            Location: idpConfig.singleLogoutServiceUrl,
-          },
-        ]
-      : undefined;
-
-    return IdentityProvider({
-      entityID: idpConfig.entityID,
-      signingCert: material,
-      singleSignOnService: ssoServices,
-      ...(sloServices ? { singleLogoutService: sloServices } : {}),
-      nameIDFormat: [
-        idpConfig.identifierFormat ||
-          'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
-      ],
-    });
-  }
-
-  generateSAMLRequest(idpName: string): {
-    samlRequest: string;
-    relayState: string;
-    requestId: string;
-  } {
-    const idpData = this.idps.get(idpName);
-    if (!idpData) {
-      throw new InvalidSAMLResponseException(`IdP not registered: ${idpName}`);
-    }
-
+    const sp = this.buildServiceProvider(endpoints, sign);
     const relayState = randomUUID();
-    const { id, context } = this.sp.createLoginRequest(idpData.idp, 'redirect', { relayState });
-    
+    const { id, context } = sp.createLoginRequest(idp, 'redirect', { relayState });
     return {
-      samlRequest: this.enableNameIdAllowCreate(context),
+      // Reescribir la solicitud invalidaría la firma, así que solo se ajusta
+      // cuando va sin firmar.
+      redirectUrl: sign ? context : this.enableNameIdAllowCreate(context),
       relayState,
       requestId: id,
     };
   }
 
-  private enableNameIdAllowCreate(context: string): string {
-    if (!/^https?:\/\//i.test(context)) {
-      return context;
-    }
-
-    try {
-      const redirectUrl = new URL(context);
-      const samlRequest = redirectUrl.searchParams.get('SAMLRequest');
-      if (!samlRequest) {
-        return context;
-      }
-
-      const xml = inflateRawSync(Buffer.from(samlRequest, 'base64')).toString('utf-8');
-      const updatedXml = xml.replace('AllowCreate="false"', 'AllowCreate="true"');
-      if (updatedXml === xml) {
-        return context;
-      }
-
-      const updatedRequest = deflateRawSync(Buffer.from(updatedXml, 'utf-8')).toString('base64');
-      redirectUrl.searchParams.set('SAMLRequest', updatedRequest);
-      return redirectUrl.toString();
-    } catch {
-      return context;
-    }
-  }
-
-  async validateSAMLResponse(
-    samlResponse: string,
-    _relayState: string,
-    idpName: string,
-    expectedRequestId?: string
+  async validateResponse(
+    encodedSAMLResponse: string,
+    idpConfig: IdPConfig,
+    { acsUrl, expectedRequestId }: ValidateResponseOptions
   ): Promise<SAMLValidationResult> {
-    const idpData = this.idps.get(idpName);
-    if (!idpData) {
-      return {
-        isValid: false,
-        errors: [`IdP not registered: ${idpName}`],
-        warnings: [],
-      };
-    }
-
     try {
-      // Para el flujo IdP-initiated con OIN, la instancia temporal de Okta
-      // envía un Issuer y un certificado de firma distintos a los registrados.
-      // En ese caso, construimos un IdentityProvider temporal con el certificado
-      // embebido en la propia respuesta — la firma sigue verificándose
-      // criptográficamente — y emitimos una advertencia en el resultado.
-      const responseIssuer = this.extractIssuer(samlResponse);
-      // Fuzzy OIN cert matching is a test-only relaxation; disabled in prod.
-      const oinTestMode = process.env.OIN_TEST_MODE === 'true';
-      const isFuzzyOIN =
-        oinTestMode &&
-        responseIssuer !== null &&
-        responseIssuer !== idpData.config.entityID &&
-        this.isFuzzyIssuerMatch(idpData.config.entityID, responseIssuer);
-
-      const validationWarnings: string[] = [];
-      let idpForValidation = idpData.idp;
-
-      if (isFuzzyOIN) {
-        const embeddedCert = this.extractSigningCertFromResponse(samlResponse);
-        if (!embeddedCert) {
-          return {
-            isValid: false,
-            errors: ['OIN test instance: cannot extract signing certificate from SAML response'],
-            warnings: [],
-          };
-        }
-        idpForValidation = IdentityProvider({
-          entityID: responseIssuer,
-          signingCert: embeddedCert,
-          singleSignOnService: [
-            {
-              Binding: Constants.namespace.binding.redirect,
-              Location: idpData.config.singleSignOnServiceUrl,
-            },
-            {
-              Binding: Constants.namespace.binding.post,
-              Location: idpData.config.singleSignOnServiceUrl,
-            },
-          ],
-          nameIDFormat: [
-            idpData.config.identifierFormat ||
-              'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
-          ],
-        });
-        validationWarnings.push(
-          `OIN test instance accepted: issuer ${responseIssuer} fuzzy-matched against ${idpData.config.entityID}`
-        );
-      }
-
-      const { extract, samlContent } = await this.sp.parseLoginResponse(idpForValidation, 'post', {
-        body: { SAMLResponse: samlResponse },
+      const sp = this.buildServiceProvider({ acsUrl, sloUrl: acsUrl }, false);
+      const idp = this.buildIdentityProvider(idpConfig);
+      const { extract, samlContent } = await sp.parseLoginResponse(idp, 'post', {
+        body: { SAMLResponse: encodedSAMLResponse },
       });
 
-      // Validaciones adicionales
-      const validationErrors: string[] = [];
+      const errors: string[] = [];
+      if (extract.issuer !== idpConfig.entityID) {
+        errors.push(`Invalid issuer: expected ${idpConfig.entityID}, got ${extract.issuer}`);
+      }
 
-      // El issuer lo acepta el fuzzy match (advertencia ya añadida); solo
-      // rechazamos si no hay fuzzy y tampoco hay coincidencia exacta.
-      if (!isFuzzyOIN && extract.issuer !== idpData.config.entityID) {
-        validationErrors.push(
-          `Invalid issuer: expected ${idpData.config.entityID}, got ${extract.issuer}`
+      const audiences = toArray(extract.audience);
+      if (!audiences.includes(this.options.spEntityId)) {
+        errors.push(
+          `Invalid audience: expected ${this.options.spEntityId}, got ${audiences.join(', ')}`
         );
       }
 
-      // Validar audience
-      if (!extract.audience || !extract.audience.includes(this.spEntityId)) {
-        validationErrors.push(
-          `Invalid audience: expected ${this.spEntityId}, got ${extract.audience}`
-        );
+      // samlify ya rechazó una assertion fuera de su ventana de validez (con la
+      // tolerancia de reloj configurada), pero acepta que no declare ninguna.
+      const notOnOrAfter = Date.parse(extract.conditions?.notOnOrAfter ?? '');
+      if (!Number.isFinite(notOnOrAfter)) {
+        errors.push('Assertion expiration is required');
       }
 
-      // Validar timestamps con clock skew.
-      // samlify expone las condiciones como extract.conditions.{notBefore,notOnOrAfter}
-      // en formato ISO (string), no como objetos Date.
-      const clockSkew = parseInt(process.env.CLOCK_SKEW_TOLERANCE || '60', 10);
-      const now = Date.now();
-      const conditions = extract.conditions || {};
-      const notBeforeRaw = conditions.notBefore;
-      const notOnOrAfterRaw = conditions.notOnOrAfter;
-      const notBefore = notBeforeRaw ? new Date(notBeforeRaw).getTime() : 0;
-      const notOnOrAfter = notOnOrAfterRaw
-        ? new Date(notOnOrAfterRaw).getTime()
-        : Number.MAX_SAFE_INTEGER;
-      const assertions = new DOMParser().parseFromString(samlContent, 'text/xml')
-        .getElementsByTagNameNS('urn:oasis:names:tc:SAML:2.0:assertion', 'Assertion');
-      const assertionId = assertions.length === 1 ? assertions[0].getAttribute('ID') : null;
-
-      if (!assertionId) {
-        validationErrors.push('SAML assertion ID is missing or ambiguous');
-      }
-      if (!notOnOrAfterRaw || !Number.isFinite(notOnOrAfter)) {
-        validationErrors.push('Assertion expiration is required');
-      }
-      const confirmations = assertionId
-        ? assertions[0].getElementsByTagNameNS('urn:oasis:names:tc:SAML:2.0:assertion', 'SubjectConfirmationData')
-        : [];
-      const signedRequestIds = Array.from(confirmations, (node) => node.getAttribute('InResponseTo'));
-      const responseRequestId = extract.response?.inResponseTo || '';
-      if (expectedRequestId) {
-        if (responseRequestId !== expectedRequestId || !signedRequestIds.includes(expectedRequestId)) {
-          validationErrors.push('SAML response does not match the initiated request');
-        }
-      } else if (responseRequestId || signedRequestIds.some(Boolean)) {
-        validationErrors.push('Unexpected InResponseTo in unsolicited SAML response');
+      // Si el IdP cifró después de firmar, samlify devuelve el XML aún cifrado.
+      const xml = samlContent.includes('EncryptedAssertion')
+        ? (await SamlLib.decryptAssertion(sp, samlContent))[0]
+        : samlContent;
+      const assertions = new DOMParser()
+        .parseFromString(xml, 'text/xml')
+        .getElementsByTagNameNS(ASSERTION_NS, 'Assertion');
+      const assertion = assertions.length === 1 ? assertions[0] : null;
+      const assertionId = assertion?.getAttribute('ID') || null;
+      if (!assertion || !assertionId) {
+        errors.push('SAML assertion ID is missing or ambiguous');
+      } else {
+        errors.push(...this.checkSubjectConfirmation(assertion, extract, acsUrl, expectedRequestId));
       }
 
-      if (notBefore && now < notBefore - clockSkew * 1000) {
-        validationErrors.push('Assertion is not yet valid');
+      if (!extract.nameID) {
+        errors.push('NameID is required');
       }
-
-      if (
-        notOnOrAfter !== Number.MAX_SAFE_INTEGER &&
-        now > notOnOrAfter + clockSkew * 1000
-      ) {
-        validationErrors.push('Assertion has expired');
+      if (errors.length > 0) {
+        return { isValid: false, errors, warnings: [] };
       }
-
-      if (validationErrors.length > 0) {
-        return {
-          isValid: false,
-          errors: validationErrors,
-          warnings: validationWarnings,
-        };
-      }
-
-      const attributes = this.mapAttributes(extract, idpData.config);
 
       return {
         isValid: true,
         errors: [],
-        warnings: validationWarnings,
-        attributes,
-        sessionIndex: extract.sessionIndex,
+        warnings: [],
+        attributes: this.mapAttributes(extract, idpConfig),
+        sessionIndex: toArray(extract.sessionIndex?.sessionIndex)[0],
         assertionId: assertionId!,
-        assertionExpiresAt: new Date(notOnOrAfter + clockSkew * 1000),
+        assertionExpiresAt: new Date(notOnOrAfter + this.clockSkewMs),
       };
     } catch (error) {
       return {
         isValid: false,
-        errors: [
-          `SAML validation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        ],
+        errors: [`SAML validation failed: ${describe(error)}`],
         warnings: [],
       };
     }
   }
 
-  generateMetadata(): string {
-    return this.sp.getMetadata();
-  }
-
-  // Implementación del puerto de dominio ISAMLValidator.
-  validateResponse(
-    encodedSAMLResponse: string,
-    relayState: string,
-    idpName: string,
+  // Comprueba que la assertion se emitió para este ACS y, si hubo una solicitud
+  // previa, que responde justamente a esa solicitud.
+  private checkSubjectConfirmation(
+    assertion: Element,
+    extract: any,
+    acsUrl: string,
     expectedRequestId?: string
-  ): Promise<SAMLValidationResult> {
-    return this.validateSAMLResponse(encodedSAMLResponse, relayState, idpName, expectedRequestId);
+  ): string[] {
+    const errors: string[] = [];
+    const data = Array.from(
+      assertion.getElementsByTagNameNS(ASSERTION_NS, 'SubjectConfirmationData')
+    );
+    if (!data.some((node) => node.getAttribute('Recipient') === acsUrl)) {
+      errors.push(`Invalid recipient: the assertion was not issued for ${acsUrl}`);
+    }
+
+    const signedRequestIds = data.map((node) => node.getAttribute('InResponseTo'));
+    const responseRequestId = extract.response?.inResponseTo || '';
+    if (expectedRequestId) {
+      if (responseRequestId !== expectedRequestId || !signedRequestIds.includes(expectedRequestId)) {
+        errors.push('SAML response does not match the initiated request');
+      }
+    } else if (responseRequestId || signedRequestIds.some(Boolean)) {
+      errors.push('Unexpected InResponseTo in unsolicited SAML response');
+    }
+    return errors;
   }
 
-  private generateSPMetadata(): string {
-    const cert = this.extractCertificateContent();
-    const encryptAssertions = process.env.SAML_ENCRYPT_ASSERTIONS === 'true';
-    const signAuthnRequests = process.env.SAML_SIGN_AUTHN_REQUESTS === 'true';
-    const encryptionKeyDescriptor = encryptAssertions
-      ? `<KeyDescriptor use="encryption">
-            <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
-              <X509Data>
-                <X509Certificate>${cert}</X509Certificate>
-              </X509Data>
-            </KeyInfo>
-          </KeyDescriptor>`
-      : '';
-
-    return `
-      <EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${this.spEntityId}">
-        <SPSSODescriptor AuthnRequestsSigned="${signAuthnRequests ? 'true' : 'false'}" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-          <KeyDescriptor use="signing">
-            <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
-              <X509Data>
-                <X509Certificate>${cert}</X509Certificate>
-              </X509Data>
-            </KeyInfo>
-          </KeyDescriptor>
-          ${encryptionKeyDescriptor}
-          <SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="${this.sloUrl || 'https://localhost:3000/auth/saml/logout'}"/>
-          <NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</NameIDFormat>
-          <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${this.acsUrl}" index="0" isDefault="true"/>
-        </SPSSODescriptor>
-      </EntityDescriptor>
-    `;
+  // Encuentra el IdP emisor entre los permitidos. Solo sirve para enrutar: la
+  // firma se verifica después con el certificado del IdP elegido.
+  findIdPByIssuer(encodedSAMLResponse: string, candidates: IdPConfig[]): IdPConfig | null {
+    try {
+      const xml = Buffer.from(encodedSAMLResponse, 'base64').toString('utf-8');
+      const issuer = new DOMParser()
+        .parseFromString(xml, 'text/xml')
+        ?.getElementsByTagNameNS(ASSERTION_NS, 'Issuer')[0]
+        ?.textContent?.trim();
+      return candidates.find((config) => config.entityID === issuer) ?? null;
+    } catch {
+      return null;
+    }
   }
 
-  private extractCertificateContent(): string {
-    if (!this.spCert) return '';
-    return this.spCert
-      .replace(/-----BEGIN CERTIFICATE-----/g, '')
-      .replace(/-----END CERTIFICATE-----/g, '')
-      .replace(/\n/g, '');
+  // --- Logout --------------------------------------------------------------
+
+  // URL para cerrar también la sesión del IdP. Null si el IdP no publica un
+  // endpoint de logout o si el SP no tiene clave para firmar la solicitud.
+  createLogoutRequest(
+    idpConfig: IdPConfig,
+    endpoints: SPEndpoints,
+    subject: { nameID: string; sessionIndex?: string },
+    relayState: string
+  ): string | null {
+    const idp = this.buildIdentityProvider(idpConfig);
+    if (!this.options.key || !logoutUrl(idp.entityMeta)) {
+      return null;
+    }
+    const sp = this.buildServiceProvider(endpoints, false);
+    return sp.createLogoutRequest(
+      idp,
+      'redirect',
+      { logoutNameID: subject.nameID, sessionIndex: subject.sessionIndex ?? '' },
+      relayState
+    ).context;
   }
 
-  private loadIdPMetadata(idpConfig: IdPConfig): string {
+  // Valida una LogoutRequest firmada del IdP (binding HTTP-Redirect) y prepara
+  // la respuesta. `rawQuery` va sin decodificar: la firma cubre los bytes tal
+  // como llegaron en la URL.
+  async readLogoutRequest(
+    idpConfig: IdPConfig,
+    endpoints: SPEndpoints,
+    rawQuery: string
+  ): Promise<{ nameID: string; responseUrl: string | null }> {
+    const raw = new Map(
+      rawQuery.split('&').map((pair) => {
+        const at = pair.indexOf('=');
+        return [pair.slice(0, at), pair.slice(at + 1)] as [string, string];
+      })
+    );
+    const octetString = ['SAMLRequest', 'RelayState', 'SigAlg']
+      .filter((name) => raw.has(name))
+      .map((name) => `${name}=${raw.get(name)}`)
+      .join('&');
+    const query = Object.fromEntries(new URLSearchParams(rawQuery));
+
+    const idp = this.buildIdentityProvider(idpConfig);
+    const sp = this.buildServiceProvider(endpoints, false);
+    const parsed = await sp.parseLogoutRequest(idp, 'redirect', { query, octetString });
+    const { issuer, nameID, request } = parsed.extract;
+
+    if (issuer !== idpConfig.entityID || !nameID) {
+      throw new InvalidSAMLResponseException('Logout request has an invalid issuer or subject');
+    }
+    if (request?.destination && request.destination !== endpoints.sloUrl) {
+      throw new InvalidSAMLResponseException('Logout request was issued for another endpoint');
+    }
+    const issuedAt = Date.parse(request?.issueInstant ?? '');
+    if (!(Math.abs(Date.now() - issuedAt) <= 5 * 60_000 + this.clockSkewMs)) {
+      throw new InvalidSAMLResponseException('Logout request is too old');
+    }
+
+    const canRespond = this.options.key && logoutUrl(idp.entityMeta);
+    return {
+      nameID,
+      responseUrl: canRespond
+        ? sp.createLogoutResponse(idp, parsed, 'redirect', query.RelayState ?? '').context
+        : null,
+    };
+  }
+
+  // --- Metadata y configuración --------------------------------------------
+
+  generateMetadata(endpoints: SPEndpoints): string {
+    return this.buildServiceProvider(
+      endpoints,
+      Boolean(this.options.signAuthnRequests)
+    ).getMetadata();
+  }
+
+  // Lee el material del IdP (metadata XML o certificado) y devuelve sus datos.
+  // Lanza si no se puede usar, para rechazar el alta en vez de fallar en el
+  // primer login.
+  inspectIdP(idpConfig: IdPConfig): IdPDetails {
+    const { entityMeta } = this.buildIdentityProvider(idpConfig);
+    const certificates = toArray<string>(entityMeta.getX509Certificate('signing'));
+    if (certificates.length === 0) {
+      throw new IdPConfigurationException('IdP metadata has no signing certificate');
+    }
+    let expirations: number[];
+    try {
+      expirations = certificates.map((cert) =>
+        Date.parse(new X509Certificate(Buffer.from(cert, 'base64')).validTo)
+      );
+    } catch {
+      throw new IdPConfigurationException('IdP signing certificate is not a valid X.509 certificate');
+    }
+
+    const ssoUrl = entityMeta.getSingleSignOnService('redirect');
+    if (typeof ssoUrl !== 'string') {
+      throw new IdPConfigurationException('IdP must publish an HTTP-Redirect SSO endpoint');
+    }
+    const sloUrl = logoutUrl(entityMeta);
+    return {
+      entityID: entityMeta.getEntityID(),
+      singleSignOnServiceUrl: ssoUrl,
+      ...(sloUrl ? { singleLogoutServiceUrl: sloUrl } : {}),
+      // Durante una rotación hay varios certificados: cuenta el que dura más.
+      certificateExpiresAt: new Date(Math.max(...expirations)),
+    };
+  }
+
+  private buildServiceProvider(endpoints: SPEndpoints, signAuthnRequests: boolean): any {
+    const { key, encryptAssertions } = this.options;
+    return ServiceProvider({
+      metadata: this.serviceProviderXml(endpoints, signAuthnRequests),
+      privateKey: key,
+      ...(encryptAssertions ? { encPrivateKey: key } : {}),
+      requestSignatureAlgorithm: Constants.algorithms.signature.RSA_SHA256,
+      nameIDFormat: [EMAIL_NAMEID],
+      wantLogoutRequestSigned: true,
+      clockDrifts: [-this.clockSkewMs, this.clockSkewMs],
+    } as any);
+  }
+
+  private serviceProviderXml(endpoints: SPEndpoints, signAuthnRequests: boolean): string {
+    const cert = (this.options.cert ?? '').replace(/-----(BEGIN|END) CERTIFICATE-----|\s/g, '');
+    const keyDescriptor = (use: string) =>
+      `<KeyDescriptor use="${use}"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>${cert}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>`;
+    return [
+      `<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${escapeXml(this.options.spEntityId)}">`,
+      `<SPSSODescriptor AuthnRequestsSigned="${signAuthnRequests}" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">`,
+      keyDescriptor('signing'),
+      this.options.encryptAssertions ? keyDescriptor('encryption') : '',
+      `<SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="${escapeXml(endpoints.sloUrl)}"/>`,
+      `<NameIDFormat>${EMAIL_NAMEID}</NameIDFormat>`,
+      `<AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${escapeXml(endpoints.acsUrl)}" index="0" isDefault="true"/>`,
+      `</SPSSODescriptor></EntityDescriptor>`,
+    ].join('');
+  }
+
+  // Un IdP entrega su metadata XML completo, o su certificado de firma junto
+  // con entityID y URL de SSO. Se aceptan ambos.
+  private buildIdentityProvider(idpConfig: IdPConfig): any {
+    const material = this.loadIdPMaterial(idpConfig).trim();
+    const common = {
+      isAssertionEncrypted: Boolean(this.options.encryptAssertions),
+      // Los mensajes de logout que enviamos al IdP van firmados.
+      wantLogoutRequestSigned: true,
+      wantLogoutResponseSigned: true,
+    };
+    if (material.includes('EntityDescriptor')) {
+      return IdentityProvider({ metadata: material, ...common });
+    }
+    if (!idpConfig.entityID || !idpConfig.singleSignOnServiceUrl) {
+      throw new IdPConfigurationException(
+        'An IdP configured with a certificate requires entityID and singleSignOnServiceUrl'
+      );
+    }
+
+    // Varios certificados PEM seguidos permiten rotar sin interrupción.
+    const certificates = material.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g
+    ) ?? [material];
+    const endpoint = (binding: 'redirect' | 'post', url: string) => ({
+      Binding: Constants.namespace.binding[binding],
+      Location: url,
+    });
+    return IdentityProvider({
+      entityID: idpConfig.entityID,
+      signingCert: certificates,
+      singleSignOnService: [
+        endpoint('redirect', idpConfig.singleSignOnServiceUrl),
+        endpoint('post', idpConfig.singleSignOnServiceUrl),
+      ],
+      ...(idpConfig.singleLogoutServiceUrl
+        ? { singleLogoutService: [endpoint('redirect', idpConfig.singleLogoutServiceUrl)] }
+        : {}),
+      nameIDFormat: [idpConfig.identifierFormat || EMAIL_NAMEID],
+      ...common,
+    });
+  }
+
+  private loadIdPMaterial(idpConfig: IdPConfig): string {
     if (idpConfig.certificateContent) {
       return idpConfig.certificateContent;
     }
-
     try {
       return readFileSync(idpConfig.certificatePath, 'utf-8');
     } catch {
-      throw new InvalidSAMLResponseException(
-        `Failed to load IdP metadata from ${idpConfig.certificatePath}`
-      );
+      throw new IdPConfigurationException(`No certificate or metadata available for ${idpConfig.id}`);
     }
   }
 
-  // El objeto `extract` proviene de samlify (parseLoginResponse) y expone las
-  // aserciones con claves dinámicas segun el IdP; se accede por mapeo de atributos.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private requireKey(): void {
+    if (!this.options.key) {
+      throw new IdPConfigurationException('Signed requests need the SP private key');
+    }
+  }
+
   private mapAttributes(extract: any, idpConfig: IdPConfig): SAMLAttributes {
-    const attributeMapping = idpConfig.attributeMapping || {
-      email: 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
-      givenName: 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname',
-      surname: 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/surname',
-      groups: 'http://schemas.xmlsoap.org/claims/Group',
-      roles: 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/role',
+    const received: Record<string, string | string[]> = extract.attributes ?? {};
+    const read = (field: string): string[] => {
+      const custom = idpConfig.attributeMapping?.[field];
+      const names = [...(custom ? [custom] : []), ...DEFAULT_ATTRIBUTES[field]];
+      const match = names.find((name) => toArray(received[name]).length > 0);
+      return match ? toArray(received[match]) : [];
     };
-
     return {
-      email: extract[attributeMapping.email] || extract.email || extract.nameID,
       nameID: extract.nameID,
-      givenName: extract[attributeMapping.givenName],
-      surname: extract[attributeMapping.surname],
-      groups: Array.isArray(extract[attributeMapping.groups])
-        ? extract[attributeMapping.groups]
-        : extract[attributeMapping.groups]
-        ? [extract[attributeMapping.groups]]
-        : [],
-      roles: Array.isArray(extract[attributeMapping.roles])
-        ? extract[attributeMapping.roles]
-        : extract[attributeMapping.roles]
-        ? [extract[attributeMapping.roles]]
-        : [],
+      email: read('email')[0] ?? extract.nameID,
+      givenName: read('givenName')[0],
+      surname: read('surname')[0],
+      groups: read('groups'),
+      roles: read('roles'),
     };
   }
 
-  getIdPList(): string[] {
-    return Array.from(this.idps.keys());
+  private enableNameIdAllowCreate(redirectUrl: string): string {
+    const url = new URL(redirectUrl);
+    const samlRequest = url.searchParams.get('SAMLRequest');
+    if (!samlRequest) {
+      return redirectUrl;
+    }
+    const xml = inflateRawSync(Buffer.from(samlRequest, 'base64')).toString('utf-8');
+    const updated = xml.replace('AllowCreate="false"', 'AllowCreate="true"');
+    url.searchParams.set('SAMLRequest', deflateRawSync(Buffer.from(updated)).toString('base64'));
+    return url.toString();
   }
+}
+
+// samlify lanza una excepción si la metadata no declara ningún logout.
+function logoutUrl(entityMeta: any): string | undefined {
+  const url = entityMeta.getSingleLogoutService()
+    ? entityMeta.getSingleLogoutService('redirect')
+    : undefined;
+  return typeof url === 'string' ? url : undefined;
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+function toArray<T = string>(value: T | T[] | null | undefined): T[] {
+  if (value === null || value === undefined || value === '') {
+    return [];
+  }
+  return Array.isArray(value) ? value : [value];
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

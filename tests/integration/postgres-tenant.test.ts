@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { PostgresTenantRepository } from '../../src/infrastructure/persistence/repositories/PostgresTenantRepository';
+import { runMigrations } from '../../src/infrastructure/persistence/database/Migrations';
 import type { PgQueryable } from '../../src/infrastructure/persistence/database/PostgresPool';
 import type { Tenant } from '../../src/shared/types/saml.types';
 
@@ -28,8 +29,9 @@ describe('PostgresTenantRepository (pg-mem)', () => {
   let repo: PostgresTenantRepository;
 
   beforeEach(async () => {
-    repo = new PostgresTenantRepository(makeDb());
-    await repo.initialize();
+    const db = makeDb();
+    await runMigrations(db);
+    repo = new PostgresTenantRepository(db);
   });
 
   it('persiste y recupera un tenant por id', async () => {
